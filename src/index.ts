@@ -191,6 +191,24 @@ async function reportSpend(env: Env, identity: Identity, delta: UsageDelta, rout
   }
 }
 
+/**
+ * The registry URL for an `/agent-keys` request, or null when the path names a
+ * registry route that isn't an agent key: the `_`-prefixed internals, or the
+ * `/users` tenant administration. Agent key labels are free text, so any other
+ * path is a label.
+ *
+ * Concatenated, never `new URL(innerPath, base)`: resolving "//x/_route" as a
+ * reference makes "x" the host and leaves "/_route" as the path, which is not
+ * the path that was checked here. The check runs on the parsed pathname, the
+ * exact string the registry routes on.
+ */
+export function agentKeysInnerUrl(innerPath: string): URL | null {
+  const innerUrl = new URL(`https://registry${innerPath}`);
+  const path = innerUrl.pathname;
+  if (path.startsWith("/_") || path === "/users" || path.startsWith("/users/")) return null;
+  return innerUrl;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -999,11 +1017,12 @@ export default {
       // them via stub.fetch directly, never through this router. Reachable
       // from outside, they would let any bearer-token holder hijack the
       // latest-session pointer, read active session ids, or probe keys.
-      if (innerPath.startsWith("/_")) {
+      // `/users` is tenant administration, operator-only via /tenant-users.
+      const innerUrl = agentKeysInnerUrl(innerPath);
+      if (!innerUrl) {
         return new Response("not found", { status: 404 });
       }
       const stub = env.REGISTRY_DO.get(env.REGISTRY_DO.idFromName("registry"));
-      const innerUrl = new URL(innerPath, "https://registry");
       if (identity.kind === "user") innerUrl.searchParams.set("owner_user_id", identity.userId);
 
       if (request.method === "POST" && innerPath === "/") {
