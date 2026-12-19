@@ -32,7 +32,7 @@ A session is a conversation unless the client says otherwise. The `hello` may ca
 
 ## Quick start
 
-You need Node.js 22.12+, a Cloudflare account with Workers and Durable Objects, and an Anthropic API key.
+You need Node.js 22.19+, a Cloudflare account with Workers and Durable Objects, and an Anthropic API key.
 
 ```sh
 git clone https://github.com/F-RND/cyrano-backend.git
