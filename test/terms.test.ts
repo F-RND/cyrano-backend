@@ -443,9 +443,11 @@ describe("RegistryDO /_terms", () => {
     ]);
     const outcomes = [await a.json(), await b.json()] as Array<{ recorded: boolean }>;
     expect(outcomes.filter((o) => o.recorded)).toHaveLength(1);
+    // Either may win: both hash before the transaction, and those finish in any
+    // order. The record kept has to be the one whose caller was told so.
     const rows = acceptanceRows(storage);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.accepted_at_ms).toBe(first);
+    expect(rows[0]!.accepted_at_ms).toBe(outcomes[0]!.recorded ? first : first + 1);
     expect(keysWithPrefix(storage, "terms-t:")).toHaveLength(1);
     expect(storage.map.get(termsGlobalKey(Date.now()))).toBe(1);
   });
