@@ -14,7 +14,7 @@
   },
   "homepage": "https://github.com/F-RND/cyrano-backend#readme",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.19"
   },
   "scripts": {
     "dev": "wrangler dev",
@@ -25,12 +25,12 @@
     "test:watch": "vitest"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261009.1",
-    "@types/node": "^22.20.5",
+    "@cloudflare/workers-types": "^5.20261209.1",
+    "@types/node": "^22.20.8",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.0",
-    "wrangler": "^4.159.0"
+    "vitest": "^5.1.2",
+    "wrangler": "^4.173.1"
   },
   "dependencies": {
     "zod": "^4.6.7"
