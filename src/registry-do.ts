@@ -67,6 +67,7 @@ import {
   sanitizeTermsAcceptance,
   TERMS_FINGERPRINT_INDEX_PREFIX,
   TERMS_GLOBAL_LIMIT_PER_DAY,
+  readTextUpTo,
   TERMS_LIST_MAX_PAGES,
   TERMS_GLOBAL_PREFIX,
   TERMS_PREFIX,
@@ -2354,8 +2355,8 @@ export class RegistryDO implements DurableObject {
   // ---- Terms of Use acceptances (first-open gate; terms.ts) ----
 
   private async submitTermsAcceptance(request: Request): Promise<Response> {
-    const raw = await request.text();
-    if (raw.length > MAX_TERMS_BODY_BYTES) {
+    const raw = await readTextUpTo(request, MAX_TERMS_BODY_BYTES);
+    if (raw === null) {
       return Response.json({ error: "too_large" }, { status: 413 });
     }
     let parsed: unknown;
@@ -2415,20 +2416,26 @@ export class RegistryDO implements DurableObject {
         entries[termsFingerprintIndexKey(fingerprintHash, stored.terms_version, stored.install_id)] = key;
       }
       await txn.put(entries);
-      return "recorded" as const;
+      return total + 1 === TERMS_GLOBAL_LIMIT_PER_DAY ? ("recorded_last" as const) : ("recorded" as const);
     });
+    const recorded = outcome === "recorded" || outcome === "recorded_last";
+    // Once a day at most, as the last slot goes: every client gets a 429 from
+    // here to midnight UTC, and nothing else would tell the operator.
+    if (outcome === "recorded_last") {
+      console.warn(`terms_daily_ceiling_reached limit=${TERMS_GLOBAL_LIMIT_PER_DAY}`);
+    }
 
     if (outcome === "rate_limited") {
       return Response.json({ error: "rate_limited" }, { status: 429 });
     }
-    if (outcome === "recorded") {
+    if (recorded) {
       // Opportunistic prune of yesterday's counters, bounded per call: the
       // keys are day-first, so everything stale is the range below today's
       // prefix, and one list of at most 128 never scans the live buckets.
       await this.pruneTermsCounters(TERMS_RATE_LIMIT_PREFIX, termsRateLimitKey("", now));
       await this.pruneTermsCounters(TERMS_GLOBAL_PREFIX, globalKey);
     }
-    return Response.json({ ok: true, recorded: outcome === "recorded" });
+    return Response.json({ ok: true, recorded });
   }
 
   private async pruneTermsCounters(prefix: string, todayKey: string): Promise<void> {

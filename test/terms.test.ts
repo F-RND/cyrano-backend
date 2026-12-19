@@ -1,7 +1,7 @@
 // Copyright 2026 Fimbriata R&D Services, LLC
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ipPrefixForRateLimit,
   MAX_TERMS_BODY_BYTES,
@@ -552,6 +552,45 @@ describe("RegistryDO /_terms", () => {
     expect(await (await registry.fetch(submit(body()))).json()).toEqual({ ok: true, recorded: false });
   });
 
+  it("logs once, as the day's last slot is taken", async () => {
+    const { registry, storage } = makeRegistry();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      storage.map.set(termsGlobalKey(Date.now()), TERMS_GLOBAL_LIMIT_PER_DAY - 2);
+      await registry.fetch(submit(body()));
+      expect(warn).not.toHaveBeenCalled();
+      const last = await registry.fetch(submit(body({ install_id: OTHER })));
+      expect(await last.json()).toEqual({ ok: true, recorded: true });
+      expect((await registry.fetch(submit(body({ install_id: OTHER, terms_version: 2 })))).status).toBe(429);
+      expect(warn.mock.calls).toEqual([[`terms_daily_ceiling_reached limit=${TERMS_GLOBAL_LIMIT_PER_DAY}`]]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("counts body bytes, not characters, and stops reading at the cap", async () => {
+    const { registry, storage } = makeRegistry();
+    // Under the cap in characters, three times over it in bytes.
+    const wide = { ...body(), pad: "\u20ac".repeat(MAX_TERMS_BODY_BYTES - 1_000) };
+    expect(JSON.stringify(wide).length).toBeLessThan(MAX_TERMS_BODY_BYTES);
+    expect((await registry.fetch(submit(wide))).status).toBe(413);
+
+    // A body with no declared length that would never end.
+    let pulled = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new Uint8Array(1_000).fill(0x20));
+      },
+    });
+    const response = await registry.fetch(
+      new Request("https://registry/_terms", { method: "POST", body: endless, duplex: "half" } as RequestInit),
+    );
+    expect(response.status).toBe(413);
+    expect(pulled).toBeLessThan(10);
+    expect(acceptanceRows(storage)).toHaveLength(0);
+  });
+
   describe("operator read", () => {
     async function seeded() {
       const made = makeRegistry();
@@ -736,6 +775,19 @@ describe("RegistryDO /_terms", () => {
       const dbg = await readAllPages(registry, "?debug=true&limit=5");
       expect(dbg.pages.map((p) => p.acceptances.length)).toEqual([5, 5, 2]);
       expect(dbg.rows.map((r) => r.install_id)).toEqual(ids.slice(3).reverse());
+    });
+
+    it("brings back matches a page read but had no room to return", async () => {
+      const { registry, storage } = makeRegistry();
+      // Every third row is debug, so two slices of three hold four production
+      // rows: one more than the page may return. A cursor at the end of the
+      // last slice, instead of at the last row returned, would lose it.
+      await seedRows(registry, storage, 15, (i) => i % 3 === 0);
+      for (const query of ["debug=false&limit=3", "debug=false&limit=4", "debug=true&limit=2", "limit=4"]) {
+        const whole = await read(registry, `?${query.replace(/limit=\d+/, "limit=1000")}`);
+        const { rows } = await readAllPages(registry, `?${query}`);
+        expect(rows, query).toEqual(whole.acceptances);
+      }
     });
 
     it("keeps two installs on one machine apart in the fingerprint index", async () => {

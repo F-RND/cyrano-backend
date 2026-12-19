@@ -318,3 +318,26 @@ export function termsDebugFilter(value: string | null): boolean | null | undefin
   if (trimmed === "false") return false;
   return null;
 }
+
+/**
+ * The request body as text, or null once more than `maxBytes` have arrived.
+ * Counts bytes, not characters, and stops reading at the cap: a chunked body
+ * declares no length, and the single registry object should not buffer one.
+ */
+export async function readTextUpTo(request: Request, maxBytes: number): Promise<string | null> {
+  if (!request.body) return "";
+  const reader = (request.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
