@@ -85,6 +85,7 @@ import type {
   AskExtraction,
   ClientAgentMessage,
   ClientHelloMessage,
+  ClientLiveVisibilityMessage,
   ClientMessage,
   ClientSessionOccasionMessage,
   ClientSessionRetentionMessage,
@@ -190,6 +191,11 @@ interface SessionMeta {
    * Optional because metas stored before lectures existed lack it; absent
    * reads as "conversation". */
   occasion?: SessionOccasionWire;
+  /** The user hid this session from connected assistants (`hello.live_hidden`,
+   * `session.live_visibility`). Outlives the end of the session, so the copy
+   * stays hidden until it is deleted. Absent until a client says something
+   * about it, and absent reads as not hidden. */
+  live_hidden?: boolean;
   /** The tenant that created this session (added 2026-07-13), when it was
    * created under a per-user token rather than the operator's own
    * AUTH_TOKEN. Undefined for every self-host / operator-created session —
@@ -367,6 +373,23 @@ export function occasionAfterFrame(
   if (typeof frame.occasion !== "string") return null;
   const occasion = sanitizeOccasion(frame.occasion);
   return occasion === (meta.occasion ?? "conversation") ? null : occasion;
+}
+
+/** The same decision for `live_hidden` (a `session.live_visibility` frame, or
+ * a reconnect hello that carries the field): the value to store, or null when
+ * there is nothing to write. A frame naming a different session is ignored,
+ * and so is anything but a boolean: a malformed frame must neither hide a
+ * session nor, worse, show a hidden one. Once the session has ended it can
+ * still be hidden (the user may have switched it off while offline, and the
+ * copy stays readable until it is deleted), but no longer shown. */
+export function liveHiddenAfterFrame(
+  meta: { session_id: string; live_hidden?: boolean; ended?: boolean },
+  frame: { session_id: string; hidden: unknown },
+): boolean | null {
+  if (frame.session_id !== meta.session_id) return null;
+  if (typeof frame.hidden !== "boolean") return null;
+  if (meta.ended && !frame.hidden) return null;
+  return frame.hidden === (meta.live_hidden === true) ? null : frame.hidden;
 }
 
 /** Collapses this tick's pass failures into the wire status. Auth failures
@@ -625,8 +648,14 @@ export class SessionDO implements DurableObject {
     // Nothing may append to an ended session: for ephemeral retention the
     // purge has already run, and anything stored now would sit there with
     // no alarm left to ever remove it — silently breaking the retention
-    // promise. (`hello` is exempted so it can answer with its own error.)
-    if (message.type !== "hello" && message.type !== "session.end") {
+    // promise. (`hello` is exempted so it can answer with its own error, and
+    // `session.live_visibility` because it adds nothing: it only sets a flag
+    // on the meta, and the copy being kept is what the user wants hidden.)
+    if (
+      message.type !== "hello" &&
+      message.type !== "session.end" &&
+      message.type !== "session.live_visibility"
+    ) {
       const meta = await this.getMeta();
       if (meta?.ended) {
         this.send(ws, { type: "error", code: "session_ended", message: "Session has ended; start a new session." });
@@ -663,6 +692,9 @@ export class SessionDO implements DurableObject {
         return;
       case "session.occasion":
         await this.handleSessionOccasion(message);
+        return;
+      case "session.live_visibility":
+        await this.handleLiveVisibility(message);
         return;
       // No default: a frame type this server doesn't know is dropped
       // silently, which is what lets a newer client send one to an older
@@ -720,6 +752,21 @@ export class SessionDO implements DurableObject {
     await this.ctx.storage.put("meta", meta);
   }
 
+  /**
+   * The user hid the live session from connected assistants, or showed it
+   * again. Read by `handleAgentContext` when it answers, so it also covers a
+   * long-poll that was already waiting. Hiding works on an ended session too.
+   * See `liveHiddenAfterFrame`.
+   */
+  private async handleLiveVisibility(message: ClientLiveVisibilityMessage): Promise<void> {
+    const meta = await this.getMeta();
+    if (!meta) return;
+    const hidden = liveHiddenAfterFrame(meta, message);
+    if (hidden === null) return;
+    meta.live_hidden = hidden;
+    await this.ctx.storage.put("meta", meta);
+  }
+
   /** Store a directed user->agent message and wake any parked context long-polls. */
   private async handleAgentMessage(message: ClientAgentMessage): Promise<void> {
     const entry: AgentDirectMessage = {
@@ -751,6 +798,16 @@ export class SessionDO implements DurableObject {
     const now = Date.now();
     let meta = await this.getMeta();
     if (meta?.ended) {
+      // The session may have ended (duration cap) while the client was
+      // offline, and this hello may be the first word that the user hid it.
+      const hidden = liveHiddenAfterFrame(meta, {
+        session_id: message.session_id,
+        hidden: message.live_hidden,
+      });
+      if (hidden !== null) {
+        meta.live_hidden = hidden;
+        await this.ctx.storage.put("meta", meta);
+      }
       this.send(ws, { type: "error", code: "session_ended", message: "Session has ended; start a new session." });
       return;
     }
@@ -784,6 +841,7 @@ export class SessionDO implements DurableObject {
         custom_categories: sanitizeDefinitions(message.custom_categories),
         detect_categories: message.detect_categories === true,
         occasion: sanitizeOccasion(message.occasion),
+        ...(typeof message.live_hidden === "boolean" ? { live_hidden: message.live_hidden } : {}),
         ...(identity?.kind === "user" ? { owner_user_id: identity.userId } : {}),
         ...(identity?.kind === "operator" ? { operator_owned: true as const } : {}),
       };
@@ -812,6 +870,13 @@ export class SessionDO implements DurableObject {
       // different session doesn't touch it: see retentionAfterFrame.
       const narrowed = retentionAfterFrame(meta, message);
       if (narrowed !== null) meta.retention = narrowed;
+      // Whether assistants may read it: authoritative when present, both ways;
+      // left alone by a hello that omits it.
+      const hidden = liveHiddenAfterFrame(meta, {
+        session_id: message.session_id,
+        hidden: message.live_hidden,
+      });
+      if (hidden !== null) meta.live_hidden = hidden;
       await this.ctx.storage.put("meta", meta);
     }
 
@@ -894,6 +959,10 @@ export class SessionDO implements DurableObject {
     // lose the ceiling. Sticky — a reconnect that failed the registry fetch
     // must not quietly turn a relayed session back into a keep-forever one.
     if (this.hostedRelay && meta.hosted_relay !== true) {
+      // Re-read: a frame delivered during the registry fetches above may have
+      // changed the meta (hidden the session, say), and writing this older
+      // copy back would undo it.
+      meta = (await this.getMeta()) ?? meta;
       meta.hosted_relay = true;
       await this.ctx.storage.put("meta", meta);
     }
@@ -908,7 +977,19 @@ export class SessionDO implements DurableObject {
     // stored segment — replayed nothing the client was missing and could
     // flood a reconnect with hundreds of no-op messages.)
     const cursor = await this.lastStoredSeq();
-    this.send(ws, { type: "hello.ack", session_id: message.session_id, server_seq_cursor: cursor });
+    // `live_hidden` is echoed only to a client that sent it: that is its proof
+    // that this server knows the switch, and any other client gets the ack it
+    // always got. Read back from storage, so it says what is in force.
+    const liveHidden =
+      typeof message.live_hidden === "boolean"
+        ? { live_hidden: ((await this.getMeta()) ?? meta).live_hidden === true }
+        : {};
+    this.send(ws, {
+      type: "hello.ack",
+      session_id: message.session_id,
+      server_seq_cursor: cursor,
+      ...liveHidden,
+    });
   }
 
   private async handleTranscript(segment: TranscriptSegment): Promise<void> {
@@ -1691,7 +1772,10 @@ export class SessionDO implements DurableObject {
       detected_categories: [],
       triggered_by_seq: await this.lastStoredSeq(),
     });
-    await this.endSessionInternal(meta);
+    // Re-read: the flush above can wait on the model for seconds, and a frame
+    // that arrived meanwhile (the user hiding the session) must not be undone
+    // by writing back the meta from before it.
+    await this.endSessionInternal((await this.getMeta()) ?? meta);
   }
 
   /** Shared by the client's session.end and the max-duration alarm. */
@@ -1874,7 +1958,7 @@ export class SessionDO implements DurableObject {
    * good manners.
    */
   private async handleAttach(request: Request): Promise<Response> {
-    const meta = await this.getMeta();
+    let meta = await this.getMeta();
     if (!meta) return new Response("not found", { status: 404 });
     if (meta.ended) {
       // Same rule as handleAgentResults: data landing after the session
@@ -1908,6 +1992,8 @@ export class SessionDO implements DurableObject {
     if (imageBase64) {
       await this.ctx.storage.put(`attachimg:${attachment.id}`, imageBase64);
     }
+    // Re-read: frames may have changed the meta while the body was arriving.
+    meta = (await this.getMeta()) ?? meta;
     meta.last_activity_at = Date.now();
     await this.ctx.storage.put("meta", meta);
 
@@ -1943,6 +2029,10 @@ export class SessionDO implements DurableObject {
    * no inbound port) — so it polls this instead. Trimmed to a recent window
    * rather than the full transcript `handleReview` returns, since this is
    * meant to be polled repeatedly.
+   *
+   * Every assistant's read of a live session ends here: agent keys on both
+   * /agent routes, and the MCP tools. So this is the one place that has to
+   * honour `live_hidden`.
    */
   private async handleAgentContext(url: URL): Promise<Response> {
     const meta = await this.getMeta();
@@ -1973,16 +2063,6 @@ export class SessionDO implements DurableObject {
       agentMessages = messagesForAgent(await this.listAgentMessages(), agentLabel);
       attachments = await this.listAttachments();
     }
-
-    const allSegments = await this.segmentsSince(0);
-    const hotState = await this.getHotState();
-    // Which slice of the transcript this caller asked for. Default is the same
-    // 40-segment tail this endpoint always returned; `since_seq`, `around_seq`,
-    // `until_seq`, `limit` and `search` let an agent go get the part of the
-    // conversation the extracted state is POINTING AT, which is the whole
-    // difference between citing evidence and guessing at it.
-    const selection = selectTranscript(allSegments, parseAgentContextQuery(url.searchParams));
-    const askTriage = triageAsks(hotState?.open_asks ?? []);
 
     // First time the agent sees an unanswered question, stamp the pickup —
     // asked→pickup is the agent's poll gap, the half of reply latency its
@@ -2031,6 +2111,41 @@ export class SessionDO implements DurableObject {
       }
       exposedAttachments.push(item);
     }
+
+    // Asked again here, not taken from `meta`: that was read before the
+    // long-poll wait, and the user may have hidden the session during it.
+    const current = (await this.getMeta()) ?? meta;
+    if (current.live_hidden === true) {
+      // An explicit list rather than the payload below with parts blanked, so
+      // a field added there later isn't served from a hidden session. What the
+      // user sent to an assistant on purpose still goes through.
+      return Response.json({
+        session_id: current.session_id,
+        retention: current.retention,
+        ended: current.ended,
+        live_hidden: true,
+        recent_segments: [],
+        transcript_range: selectTranscript([], parseAgentContextQuery(new URLSearchParams())).range,
+        transcript_notes: TRANSCRIPT_NOTES,
+        hot_state: null,
+        hot_state_lag_seq: null,
+        open_asks_actionable: [],
+        open_asks_filtered: [],
+        session_notes: [],
+        agent_messages: exposedMessages,
+        attachments: exposedAttachments,
+      });
+    }
+
+    const allSegments = await this.segmentsSince(0);
+    const hotState = await this.getHotState();
+    // Which slice of the transcript this caller asked for. Default is the same
+    // 40-segment tail this endpoint always returned; `since_seq`, `around_seq`,
+    // `until_seq`, `limit` and `search` let an agent go get the part of the
+    // conversation the extracted state is POINTING AT, which is the whole
+    // difference between citing evidence and guessing at it.
+    const selection = selectTranscript(allSegments, parseAgentContextQuery(url.searchParams));
+    const askTriage = triageAsks(hotState?.open_asks ?? []);
 
     return Response.json({
       session_id: meta.session_id,

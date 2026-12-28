@@ -239,6 +239,17 @@ export interface ClientHelloMessage {
    * as a plain string because the server sanitizes whatever arrives.
    */
   occasion?: string;
+  /**
+   * The user has hidden this session from connected assistants: while true,
+   * the agent context read carries no transcript, state or notes, only what
+   * the user sent an assistant on purpose. Optional and additive: absent (an
+   * older client) leaves whatever is stored alone, which for a new session is
+   * "not hidden". `session.live_visibility` changes it mid-session. A hello
+   * that carries it gets `live_hidden` back in `hello.ack`. On a session that
+   * has already ended, true is still stored, and the answer is the usual
+   * `session_ended` error.
+   */
+  live_hidden?: boolean;
 }
 
 export interface ClientTranscriptMessage {
@@ -335,6 +346,21 @@ export interface ClientSessionOccasionMessage {
   occasion: string;
 }
 
+/**
+ * Hide the live session from connected assistants, or show it again. Routed
+ * like `session.retention` (a frame naming a different session is ignored) but
+ * it works both ways: showing the session again makes all of it readable, the
+ * hidden part included. An ended session can still be hidden, but not shown
+ * again. No reply. A server that predates this frame ignores it,
+ * so a client learns whether its server knows the switch from `hello.ack`, not
+ * from here.
+ */
+export interface ClientLiveVisibilityMessage {
+  type: "session.live_visibility";
+  session_id: string;
+  hidden: boolean;
+}
+
 export type ClientMessage =
   | ClientHelloMessage
   | ClientTranscriptMessage
@@ -345,7 +371,8 @@ export type ClientMessage =
   | ClientSessionExtendMessage
   | ClientSessionRetentionMessage
   | ClientAgentMessage
-  | ClientSessionOccasionMessage;
+  | ClientSessionOccasionMessage
+  | ClientLiveVisibilityMessage;
 
 // ---- Server -> Client ----
 
@@ -353,6 +380,10 @@ export interface ServerHelloAckMessage {
   type: "hello.ack";
   session_id: string;
   server_seq_cursor: number; // last seq the server has durably stored
+  /** Whether the session is hidden from assistants now. Present only when the
+   * hello carried `live_hidden`. Its absence there tells the client that this
+   * server predates the switch and hides nothing. */
+  live_hidden?: boolean;
 }
 
 /**
