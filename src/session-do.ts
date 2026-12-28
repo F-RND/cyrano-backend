@@ -196,6 +196,9 @@ interface SessionMeta {
    * stays hidden until it is deleted. Absent until a client says something
    * about it, and absent reads as not hidden. */
   live_hidden?: boolean;
+  /** Questions to an assistant that already existed when the session was last
+   * hidden. Each carries an excerpt of it, so they aren't listed while hidden. */
+  withheld_question_ids?: string[];
   /** The tenant that created this session (added 2026-07-13), when it was
    * created under a per-user token rather than the operator's own
    * AUTH_TOKEN. Undefined for every self-host / operator-created session —
@@ -373,6 +376,20 @@ export function occasionAfterFrame(
   if (typeof frame.occasion !== "string") return null;
   const occasion = sanitizeOccasion(frame.occasion);
   return occasion === (meta.occasion ?? "conversation") ? null : occasion;
+}
+
+/** The questions a context read may list: all of them, or, while the session
+ * is hidden, only those asked since and still waiting for a reply. The app
+ * packs an excerpt of the session into each one. Once a hidden session has
+ * ended none can be answered, so none is listed. */
+function questionsForContext(
+  meta: { live_hidden?: boolean; ended?: boolean; withheld_question_ids?: string[] },
+  messages: AgentDirectMessage[],
+): AgentDirectMessage[] {
+  if (meta.live_hidden !== true) return messages;
+  if (meta.ended) return [];
+  const withheld = new Set(meta.withheld_question_ids);
+  return messages.filter((m) => !m.answered && !withheld.has(m.id));
 }
 
 /** The same decision for `live_hidden` (a `session.live_visibility` frame, or
@@ -763,8 +780,15 @@ export class SessionDO implements DurableObject {
     if (!meta) return;
     const hidden = liveHiddenAfterFrame(meta, message);
     if (hidden === null) return;
-    meta.live_hidden = hidden;
+    await this.setLiveHidden(meta, hidden);
     await this.ctx.storage.put("meta", meta);
+  }
+
+  /** Hide or show the session on `meta`, which the caller stores. Hiding also
+   * notes the questions that already exist: see `questionsForContext`. */
+  private async setLiveHidden(meta: SessionMeta, hidden: boolean): Promise<void> {
+    meta.live_hidden = hidden;
+    if (hidden) meta.withheld_question_ids = (await this.listAgentMessages()).map((m) => m.id);
   }
 
   /** Store a directed user->agent message and wake any parked context long-polls. */
@@ -805,7 +829,7 @@ export class SessionDO implements DurableObject {
         hidden: message.live_hidden,
       });
       if (hidden !== null) {
-        meta.live_hidden = hidden;
+        await this.setLiveHidden(meta, hidden);
         await this.ctx.storage.put("meta", meta);
       }
       this.send(ws, { type: "error", code: "session_ended", message: "Session has ended; start a new session." });
@@ -876,7 +900,7 @@ export class SessionDO implements DurableObject {
         session_id: message.session_id,
         hidden: message.live_hidden,
       });
-      if (hidden !== null) meta.live_hidden = hidden;
+      if (hidden !== null) await this.setLiveHidden(meta, hidden);
       await this.ctx.storage.put("meta", meta);
     }
 
@@ -2052,7 +2076,7 @@ export class SessionDO implements DurableObject {
     let attachments = await this.listAttachments();
     const hasUndelivered = (list: StoredAttachment[]) =>
       list.some((a) => a.destination === "agent" && !a.delivered_to_agent);
-    if (waitMs > 0 && !agentMessages.some((m) => !m.answered) && !hasUndelivered(attachments)) {
+    if (waitMs > 0 && !questionsForContext(meta, agentMessages).some((m) => !m.answered) && !hasUndelivered(attachments)) {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, waitMs);
         this.contextWaiters.push(() => {
@@ -2069,7 +2093,7 @@ export class SessionDO implements DurableObject {
     // polling cadence controls. Ids and deltas only; never message text.
     const exposedMessages = agentMessages.slice(-10);
     const pickedUpAt = Date.now();
-    for (const m of exposedMessages) {
+    for (const m of questionsForContext(meta, exposedMessages)) {
       if (m.answered || m.picked_up_at_ms !== undefined) continue;
       m.picked_up_at_ms = pickedUpAt;
       await this.ctx.storage.put(`agentmsg:${m.id}`, m);
@@ -2132,10 +2156,7 @@ export class SessionDO implements DurableObject {
         open_asks_actionable: [],
         open_asks_filtered: [],
         session_notes: [],
-        // Only questions still waiting for a reply. The app packs an excerpt of
-        // the session into each one, so listing an answered question would let
-        // that excerpt be read again after the user hid the session.
-        agent_messages: exposedMessages.filter((m) => !m.answered),
+        agent_messages: questionsForContext(current, exposedMessages),
         attachments: exposedAttachments,
       });
     }

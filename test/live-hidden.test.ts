@@ -384,27 +384,72 @@ describe("the agent context of a hidden session", () => {
     expect(ws.sent.at(-1)).toMatchObject({ type: "agent.reply", reply_to: "q1" });
   });
 
-  it("stops listing a question once it is answered, along with the excerpt packed into it", async () => {
+  it("lists only questions asked since it was hidden and not yet answered", async () => {
     const s = makeSession();
     const ws = await s.hello();
     await s.fill(ws);
-    await s.frame(ws, { type: "agent.message", id: "q1", text: `CONTEXT: ${SECRET}\nQUESTION: And?`, at: 5 });
-    await s.frame(ws, { type: "agent.message", id: "q2", text: "Still waiting?", at: 6 });
-    await s.request(`/agent/sessions/${SESSION_ID}/results`, {
+    const ask = (id: string, text: string) => s.frame(ws, { type: "agent.message", id, text, at: 5 });
+    const answer = (reply_to: string) => s.request(`/agent/sessions/${SESSION_ID}/results`, {
       method: "POST",
-      body: JSON.stringify({ replies: [{ reply_to: "q1", text: "Done." }] }),
+      body: JSON.stringify({ replies: [{ reply_to, text: "Done." }] }),
     });
-    expect((await s.context()).agent_messages).toHaveLength(2);
+    const listed = async () => (await s.context()).agent_messages.map((m: { id: string }) => m.id).sort();
+    await ask("done", `CONTEXT: ${SECRET}`);
+    await ask("open", `CONTEXT: ${SECRET}`);
+    await answer("done");
 
     await s.setHidden(ws, true);
     const text = await s.contextText();
     expect(text).not.toContain(SECRET);
-    expect(JSON.parse(text)).toEqual(hiddenPayload({
-      agent_messages: [expect.objectContaining({ id: "q2" })],
-    }));
+    expect(JSON.parse(text)).toEqual(hiddenPayload());
+
+    await ask("later", "Asked while hidden");
+    expect(await listed()).toEqual(["later"]);
+    // A reconnect that says "still hidden" hides nothing more.
+    await s.hello({ live_hidden: true });
+    expect(await listed()).toEqual(["later"]);
+    await answer("later");
+    expect(await listed()).toEqual([]);
 
     await s.setHidden(ws, false);
-    expect((await s.context()).agent_messages).toHaveLength(2);
+    expect(await listed()).toEqual(["done", "later", "open"]);
+  });
+
+  it("answers a parked long-poll by what is true when it wakes", async () => {
+    const s = makeSession();
+    const ws = await s.hello();
+    await s.frame(ws, { type: "agent.message", id: "q1", text: `CONTEXT: ${SECRET}`, at: 5 });
+    await s.request(`/agent/sessions/${SESSION_ID}/results`, {
+      method: "POST",
+      body: JSON.stringify({ replies: [{ reply_to: "q1", text: "Done." }] }),
+    });
+    const poll = s.context("?wait_ms=20000");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await s.setHidden(ws, true);
+    const attached = await s.request(`/session/${SESSION_ID}/attach`, {
+      method: "POST",
+      body: JSON.stringify({ id: "a1", source: "clipboard", destination: "agent", text: "this page", keep: true, at: 6 }),
+    });
+    expect(attached.status).toBe(200);
+    expect(await poll).toEqual(hiddenPayload({
+      attachments: [expect.objectContaining({ id: "a1" })],
+    }));
+  });
+
+  it("keeps a long-poll waiting when the only open question was asked before hiding", async () => {
+    const s = makeSession();
+    const ws = await s.hello();
+    await s.frame(ws, { type: "agent.message", id: "before", text: "Asked first", at: 5 });
+    await s.hello({ live_hidden: true });
+    let answeredEarly = false;
+    const poll = s.context("?wait_ms=20000").then((body) => {
+      answeredEarly = true;
+      return body;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(answeredEarly).toBe(false);
+    await s.frame(ws, { type: "agent.message", id: "after", text: "Asked second", at: 6 });
+    expect((await poll).agent_messages).toEqual([expect.objectContaining({ id: "after" })]);
   });
 
   it("covers a long-poll that was waiting when the user hid the session", async () => {
@@ -430,6 +475,15 @@ describe("the agent context of a hidden session", () => {
     expect(await s.context(`?search=${SECRET}`)).toEqual(hiddenPayload({ ended: true }));
     // The copy itself is still there: hidden, not deleted.
     expect((await s.storage.list({ prefix: "seg:" })).size).toBe(3);
+  });
+
+  it("lists no question once it has ended, since none can be answered", async () => {
+    const s = makeSession();
+    const ws = await s.hello({ live_hidden: true });
+    await s.frame(ws, { type: "agent.message", id: "q1", text: `CONTEXT: ${SECRET}`, at: 5 });
+    expect((await s.context()).agent_messages).toHaveLength(1);
+    await s.frame(ws, { type: "session.end", session_id: SESSION_ID });
+    expect(await s.context()).toEqual(hiddenPayload({ ended: true }));
   });
 
   const SESSION_ENDED = { type: "error", code: "session_ended", message: "Session has ended; start a new session." };

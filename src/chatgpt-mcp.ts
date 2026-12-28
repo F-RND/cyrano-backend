@@ -1198,7 +1198,7 @@ const GET_CONTEXT_TOOL = {
       context: { type: ["object", "null"] },
       writable: {
         type: "boolean",
-        description: "Whether to offer cyrano_add_session_note or cyrano_send_reply right now. False when nothing is relaying or when the session has ended: an ended session stays readable for its retention window, but nothing more can be written into it. Don't offer to save a note when this is false. Also false while the user hides the live session from assistants (`reason: \"live_hidden\"`). A write is still accepted then: don't offer one, but file a note the user asks for with cyrano_add_session_note, and a pending question in `context.agent_messages` can still be answered with cyrano_send_reply.",
+        description: "Whether to offer cyrano_add_session_note or cyrano_send_reply right now. False when nothing is relaying or when the session has ended: an ended session stays readable for its retention window, but nothing more can be written into it. Don't offer to save a note when this is false. Also false while the user hides the live session from assistants (`reason: \"live_hidden\"`). While that session is still running a write is accepted all the same: don't offer one, but file a note the user asks for with cyrano_add_session_note, and a pending question in `context.agent_messages` can still be answered with cyrano_send_reply.",
       },
       // Present only when `active` is false. An empty read has several very
       // different causes and identical shape without these.
@@ -1226,7 +1226,7 @@ const GET_CONTEXT_TOOL = {
 const ADD_NOTE_TOOL = {
   name: "cyrano_add_session_note",
   title: "Add a note to the live Cyrano session",
-  description: "File a note, reminder, decision, commitment, follow-up, or study cue into the conversation Cyrano is relaying right now. Use it whenever the user asks you to note, remember, capture, or remind them of something during a session — it lands in the session's Notes beside the ones they typed, tagged with your name, and is never spoken aloud. Notes attach to the live session automatically; there is no session id to supply. They can only be filed while the session is running: once it has ended the call is refused (cyrano_get_live_context reports `writable: false`), and the user would need to start a new session — tell them the note was not saved rather than retrying.",
+  description: "File a note, reminder, decision, commitment, follow-up, or study cue into the conversation Cyrano is relaying right now. Use it whenever the user asks you to note, remember, capture, or remind them of something during a session — it lands in the session's Notes beside the ones they typed, tagged with your name, and is never spoken aloud. Notes attach to the live session automatically; there is no session id to supply. They can only be filed while the session is running: once it has ended the call is refused (cyrano_get_live_context reports `writable: false`), and the user would need to start a new session — tell them the note was not saved rather than retrying. `writable` is also false while the user hides the session from assistants (`reason: \"live_hidden\"`): a note they ask for is still saved then, so file it.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1277,7 +1277,7 @@ const ADD_NOTE_TOOL = {
 const SEND_REPLY_TOOL = {
   name: "cyrano_send_reply",
   title: "Reply to a Cyrano question",
-  description: "Use this only when the user explicitly asks you to answer a pending direct question from cyrano_get_live_context. The short reply is delivered back through Cyrano and may be spoken in the user's ear. Replies can only be sent while the session is running (cyrano_get_live_context reports `writable`).",
+  description: "Use this only when the user explicitly asks you to answer a pending direct question from cyrano_get_live_context. The short reply is delivered back through Cyrano and may be spoken in the user's ear. Replies can only be sent while the session is running (cyrano_get_live_context reports `writable`). `writable` is also false while the user hides the session from assistants (`reason: \"live_hidden\"`): a question still listed then can be answered.",
   inputSchema: {
     type: "object",
     properties: {
