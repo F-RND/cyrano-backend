@@ -1198,7 +1198,7 @@ const GET_CONTEXT_TOOL = {
       context: { type: ["object", "null"] },
       writable: {
         type: "boolean",
-        description: "Whether cyrano_add_session_note and cyrano_send_reply would land right now. False when nothing is relaying or when the session has ended: an ended session stays readable for its retention window, but nothing more can be written into it. Don't offer to save a note when this is false. Also false while the user hides the live session from assistants (`reason: \"live_hidden\"`); a pending question in `context.agent_messages` can still be answered with cyrano_send_reply then.",
+        description: "Whether to offer cyrano_add_session_note or cyrano_send_reply right now. False when nothing is relaying or when the session has ended: an ended session stays readable for its retention window, but nothing more can be written into it. Don't offer to save a note when this is false. Also false while the user hides the live session from assistants (`reason: \"live_hidden\"`). A write is still accepted then: don't offer one, but file a note the user asks for with cyrano_add_session_note, and a pending question in `context.agent_messages` can still be answered with cyrano_send_reply.",
       },
       // Present only when `active` is false. An empty read has several very
       // different causes and identical shape without these.
@@ -1683,19 +1683,21 @@ async function runWorkflow(
  * first, each item appears once: the newest copy, except that an image, which
  * only the first delivery carries, is never dropped for a copy without it. */
 function sentOnPurpose(...contexts: JsonObject[]): JsonObject {
-  const merged = (field: "agent_messages" | "attachments"): JsonObject[] => {
-    const byId = new Map<unknown, JsonObject>();
-    for (const context of contexts) {
-      const items = context[field];
-      if (!Array.isArray(items)) continue;
-      for (const item of items as JsonObject[]) {
-        if (byId.get(item.id)?.image_base64 && !item.image_base64) continue;
-        byId.set(item.id, item);
-      }
+  // Attachments are merged across the reads, since a delivery can happen only
+  // once. Questions are listed again until answered, so only the last read's
+  // list counts: an earlier one, from before the user hid the session, can
+  // still hold an answered question and the session excerpt packed into it.
+  const byId = new Map<unknown, JsonObject>();
+  for (const context of contexts) {
+    const items = context.attachments;
+    if (!Array.isArray(items)) continue;
+    for (const item of items as JsonObject[]) {
+      if (byId.get(item.id)?.image_base64 && !item.image_base64) continue;
+      byId.set(item.id, item);
     }
-    return [...byId.values()];
-  };
-  return { agent_messages: merged("agent_messages"), attachments: merged("attachments") };
+  }
+  const questions = contexts.at(-1)?.agent_messages;
+  return { agent_messages: Array.isArray(questions) ? questions : [], attachments: [...byId.values()] };
 }
 
 /**

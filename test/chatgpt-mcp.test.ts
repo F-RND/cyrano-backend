@@ -1184,14 +1184,15 @@ describe("cyrano_workflow over the live session and over a tag", () => {
     // Deliveries happen once: the kept page's image came with the first read
     // only, and the second read is the only one that has the late items.
     const withImage = { ...PAGE, image_base64: "aW1hZ2U=" };
-    const answered = { ...QUESTION, answered: true };
+    // The first read also lists a question answered since, which the hidden
+    // session no longer does.
     const late = { id: "a2", source: "clipboard", text: "sent a moment later", at: 7 };
     const lateQuestion = { ...QUESTION, id: "q2", text: "And of Chile?" };
     const { env } = fakeEnv({
       ...LIVE,
       session: (url) => Response.json(
         url.searchParams.has("around_seq")
-          ? hiddenContext({ agent_messages: [answered, lateQuestion], attachments: [PAGE, late] })
+          ? hiddenContext({ agent_messages: [lateQuestion], attachments: [PAGE, late] })
           : { ...FIRST, agent_messages: [QUESTION], attachments: [withImage] },
       ),
     });
@@ -1199,7 +1200,7 @@ describe("cyrano_workflow over the live session and over a tag", () => {
     expect(result.reason).toBe("live_hidden");
     expect(result.directive).not.toMatch(/Krebs|[Mm]idterm/);
     expect(result.directive).toContain(
-      JSON.stringify({ agent_messages: [answered, lateQuestion], attachments: [withImage, late] }),
+      JSON.stringify({ agent_messages: [lateQuestion], attachments: [withImage, late] }),
     );
   });
 

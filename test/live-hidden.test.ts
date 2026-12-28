@@ -384,6 +384,29 @@ describe("the agent context of a hidden session", () => {
     expect(ws.sent.at(-1)).toMatchObject({ type: "agent.reply", reply_to: "q1" });
   });
 
+  it("stops listing a question once it is answered, along with the excerpt packed into it", async () => {
+    const s = makeSession();
+    const ws = await s.hello();
+    await s.fill(ws);
+    await s.frame(ws, { type: "agent.message", id: "q1", text: `CONTEXT: ${SECRET}\nQUESTION: And?`, at: 5 });
+    await s.frame(ws, { type: "agent.message", id: "q2", text: "Still waiting?", at: 6 });
+    await s.request(`/agent/sessions/${SESSION_ID}/results`, {
+      method: "POST",
+      body: JSON.stringify({ replies: [{ reply_to: "q1", text: "Done." }] }),
+    });
+    expect((await s.context()).agent_messages).toHaveLength(2);
+
+    await s.setHidden(ws, true);
+    const text = await s.contextText();
+    expect(text).not.toContain(SECRET);
+    expect(JSON.parse(text)).toEqual(hiddenPayload({
+      agent_messages: [expect.objectContaining({ id: "q2" })],
+    }));
+
+    await s.setHidden(ws, false);
+    expect((await s.context()).agent_messages).toHaveLength(2);
+  });
+
   it("covers a long-poll that was waiting when the user hid the session", async () => {
     const s = makeSession();
     const ws = await s.hello();

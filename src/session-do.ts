@@ -2132,7 +2132,10 @@ export class SessionDO implements DurableObject {
         open_asks_actionable: [],
         open_asks_filtered: [],
         session_notes: [],
-        agent_messages: exposedMessages,
+        // Only questions still waiting for a reply. The app packs an excerpt of
+        // the session into each one, so listing an answered question would let
+        // that excerpt be read again after the user hid the session.
+        agent_messages: exposedMessages.filter((m) => !m.answered),
         attachments: exposedAttachments,
       });
     }
