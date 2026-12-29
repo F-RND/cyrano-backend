@@ -461,6 +461,42 @@ describe("a relayed session that ends before its hello is answered", () => {
   }
 });
 
+describe("a frame delivered while a relay-only hello is asking the registry", () => {
+  for (const [during, lookupFails] of [["/_active", false], ["/_entitlement", true]] as const) {
+    it(`leaves the session relay-only when it lands during ${during}`, async () => {
+      const s = makeSession();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let reached!: () => void;
+      const waiting = new Promise<void>((resolve) => (reached = resolve));
+      s.registry.fetch = async (url: string) => {
+        if (url.includes(during)) {
+          reached();
+          await gate;
+        }
+        if (url.includes("/_entitlement")) {
+          if (lookupFails) throw new Error("registry unavailable");
+          return Response.json({ entitled: false, plan: "pro-relay" });
+        }
+        return Response.json({ ok: true });
+      };
+      const ws = new FakeSocket();
+      ws.attachment = { identity: { kind: "user", userId: "user_1" } };
+      const greeting = s.frame(ws, {
+        type: "hello", session_id: SESSION_ID, retention: "pinned", input_route: "built_in_mic", relay_only: true,
+      });
+      await waiting;
+      for (const seq of [1, 2, 3, 4]) await s.say(ws, seq);
+      expect(asked).toEqual([]);
+      release();
+      await greeting;
+      await s.end(ws);
+      expect(asked).toEqual([]);
+      expect(s.storage.map.get("alarm:purpose")).toBe("relay_ttl");
+    });
+  }
+});
+
 describe("a model reply that arrives after its text was erased", () => {
   it("is not stored once the duration cap has ended a keep-nothing session", async () => {
     const s = makeSession();

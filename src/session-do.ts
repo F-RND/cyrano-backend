@@ -923,8 +923,21 @@ export class SessionDO implements DurableObject {
     // DO would close the socket (1012) in a tight reconnect loop. It bites the
     // owned+hosted path hardest: its extra cold `_entitlement` subrequest widens
     // the await window (BYOK/self-host skip it, which is why they never flap).
-    // userEntitled defaults true here; the persist after the entitlement fetch
-    // records the authoritative value.
+    // What the client asserted is in that first persist, so a frame delivered
+    // during the fetches restores it. A plan lookup can only narrow it; the
+    // persist after it records the authoritative values.
+    //
+    // The client says this session is relay-only (a Pro device relaying through
+    // a backend so agents can read along, analysis already done locally). Honor
+    // it, but STILL ask the registry when there is an owner to ask about: the
+    // client's flag settles analysis, and only the plan can settle whether this
+    // is OUR deployment — which is what the retention ceiling keys on. Skipping
+    // the lookup (the first cut) left every hosted relay session looking
+    // self-hosted, so the ceiling never applied to the sessions it exists for.
+    const assertedRelayOnly = message.relay_only === true;
+    this.userEntitled = !assertedRelayOnly;
+    this.relayOnly = assertedRelayOnly;
+    this.hostedRelay = false;
     this.persistSocketRuntime(ws);
 
     // Claim "latest active session" so an external agent can poll a single
@@ -948,20 +961,6 @@ export class SessionDO implements DurableObject {
     // userEntitled=false + relayOnly=true here: the session transits for the
     // agent loop, but analysis is deliberately the device's job — this is the
     // guard that keeps a relay session from spending the operator's LLM key.
-    this.userEntitled = true;
-    this.relayOnly = false;
-    this.hostedRelay = false;
-    // The client says this session is relay-only (a Pro device relaying through
-    // a backend so agents can read along, analysis already done locally). Honor
-    // it, but STILL ask the registry when there is an owner to ask about: the
-    // client's flag settles analysis, and only the plan can settle whether this
-    // is OUR deployment — which is what the retention ceiling keys on. Skipping
-    // the lookup here (the first cut) left every hosted relay session looking
-    // self-hosted, so the ceiling never applied to the sessions it exists for.
-    if (message.relay_only === true) {
-      this.userEntitled = false;
-      this.relayOnly = true;
-    }
     if (meta.owner_user_id && !this.clientLlmApiKey) {
       const ent = (await registry
         .fetch(`https://registry/_entitlement?user_id=${encodeURIComponent(meta.owner_user_id)}`)
@@ -970,8 +969,10 @@ export class SessionDO implements DurableObject {
       const access = sessionAnalysisAccess(ent ?? { entitled: true });
       // The client's assertion only ever narrows: a plan that would allow
       // analysis cannot re-grant it over a client that asked for relay-only.
-      this.userEntitled = this.relayOnly ? false : access.userEntitled;
-      this.relayOnly = this.relayOnly || access.relayOnly;
+      // Read from the message, not from `this.relayOnly`: a frame delivered
+      // during the fetch restores the fields from the socket.
+      this.userEntitled = assertedRelayOnly ? false : access.userEntitled;
+      this.relayOnly = assertedRelayOnly || access.relayOnly;
       // The two flags fail in opposite directions on a lookup failure.
       // Analysis fails OPEN (a registry blip must not degrade a paying user's
       // session — the default above). Retention fails CLOSED: a tenant-owned
@@ -980,7 +981,7 @@ export class SessionDO implements DurableObject {
       // ran (first hello → registry blip → pin or max-duration end would
       // otherwise keep the server copy forever). A real reply that says the
       // plan is not a relay still wins — only the failure path assumes.
-      this.hostedRelay = ent === null ? this.relayOnly : access.hostedRelay;
+      this.hostedRelay = ent === null ? assertedRelayOnly : access.hostedRelay;
     }
     // The retention ceiling's flag goes into META, not only socket runtime:
     // the max-duration alarm ends sessions with no socket to restore runtime
