@@ -14,6 +14,7 @@
 //    collected;
 //  - a redact blanks every promise, suggestion, answer and assistant line;
 //  - a redact keeps only the lines that are surely the user's own;
+//  - a line once redacted stays redacted when it is sent again;
 //  - a pull answer written across a redact reaches the asker empty;
 //  - price-test samples go with the text, on a redact and on a purge;
 //  - a relayed session that ends before its hello is answered still gets the
@@ -335,6 +336,20 @@ describe("a redact keeps only the lines that are surely the user's own", () => {
   const line = (seq: number, speaker: string, text: string) => ({
     type: "transcript",
     segment: { session_id: SESSION_ID, seq, t_start: seq * 1000, t_end: seq * 1000 + 900, speaker, confidence: 1, text, final: true },
+  });
+
+  it("keeps a redacted line blanked when the app sends the original again", async () => {
+    const s = makeSession();
+    const ws = await s.hello("pinned");
+    await s.frame(ws, line(1, "OTHER", `their line about ${SECRET}`));
+    await s.redact();
+    await s.frame(ws, line(1, "OTHER", `their line about ${SECRET}`));
+    await s.frame(ws, line(1, "USER", `their line about ${SECRET}`));
+    await s.frame(ws, line(2, "OTHER", "said after the redact"));
+    const stored = [...s.storage.map]
+      .filter(([key]) => key.startsWith("seg:"))
+      .map(([, value]) => (value as { text: string }).text);
+    expect(stored).toEqual(["[redacted]", "said after the redact"]);
   });
 
   it("removes a line nobody could be found for, with the other person's and captured audio", async () => {

@@ -1048,8 +1048,14 @@ export class SessionDO implements DurableObject {
   }
 
   private async handleTranscript(segment: TranscriptSegment): Promise<void> {
-    await this.ctx.storage.put(segKey(segment.seq), segment);
     const meta = await this.getMeta();
+    // A redact is permanent. The app can still hold a line's original and send
+    // it again, so a line already blanked stays blanked.
+    if (meta?.redacted) {
+      const stored = await this.ctx.storage.get<TranscriptSegment>(segKey(segment.seq));
+      if (stored?.text === "[redacted]") segment = { ...segment, text: "[redacted]" };
+    }
+    await this.ctx.storage.put(segKey(segment.seq), segment);
     if (meta) {
       meta.last_activity_at = Date.now();
       await this.ctx.storage.put("meta", meta);
