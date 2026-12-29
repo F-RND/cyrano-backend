@@ -12,6 +12,10 @@
 //    not stored;
 //  - a redact also takes the questions put to assistants and any image not yet
 //    collected;
+//  - a redact blanks every promise, suggestion, answer and assistant line;
+//  - price-test samples go with the text, on a redact and on a purge;
+//  - a relayed session that ends before its hello is answered still gets the
+//    server's ceiling on how long it is kept;
 //  - a session deleted with its socket open stays deleted and stores nothing
 //    more, without telling the device to stop.
 
@@ -45,8 +49,13 @@ class FakeStorage {
     if (opts.reverse) keys.reverse();
     return new Map(keys.slice(0, opts.limit).map((k) => [k, structuredClone(this.map.get(k)) as T]));
   }
-  async setAlarm(): Promise<void> {}
-  async deleteAlarm(): Promise<void> {}
+  alarm: number | null = null;
+  async setAlarm(at: number): Promise<void> {
+    this.alarm = at;
+  }
+  async deleteAlarm(): Promise<void> {
+    this.alarm = null;
+  }
   async transaction<T>(fn: (txn: FakeStorage) => Promise<T>): Promise<T> {
     return fn(this);
   }
@@ -130,7 +139,7 @@ function heldModel() {
   return { waiting, release };
 }
 
-function makeSession() {
+function makeSession(vars: Record<string, string> = {}) {
   const storage = new FakeStorage();
   const sockets: FakeSocket[] = [];
   const ctx = {
@@ -162,6 +171,7 @@ function makeSession() {
     LLM_MODEL: "claude-haiku-4-5",
     AUTH_TOKEN: "op",
     REGISTRY_DO: { get: () => registry, idFromName: (n: string) => n },
+    ...vars,
   } as unknown as Env;
   const session = new SessionDO(ctx, env);
 
@@ -201,6 +211,14 @@ function makeSession() {
     expect(response.status).toBe(200);
     return response.text();
   }
+  async function reviewText(): Promise<string> {
+    const response = await session.fetch(new Request(`https://session/session/${SESSION_ID}/review`));
+    expect(response.status).toBe(200);
+    return response.text();
+  }
+  async function push(body: unknown): Promise<void> {
+    expect((await slowUpload("results", body, async () => {})).status).toBe(200);
+  }
   async function remove(): Promise<void> {
     const response = await session.fetch(new Request(`https://session/session/${SESSION_ID}`, { method: "DELETE" }));
     expect(response.status).toBe(200);
@@ -218,8 +236,25 @@ function makeSession() {
       },
     } as unknown as Request);
   }
-  return { session, storage, registry, holdSpendReport, hello, frame, say, end, redact, contextText, remove, slowUpload };
+  return { session, storage, registry, holdSpendReport, hello, frame, say, end, redact, contextText, reviewText, push, remove, slowUpload };
 }
+
+/** The stored candidates from one source. */
+function candidates(storage: FakeStorage, source: string): string[] {
+  return [...storage.map]
+    .filter(([key, value]) => key.startsWith("candidate:") && (value as { candidate: { source: string } }).candidate.source === source)
+    .map(([, value]) => (value as { candidate: { text: string } }).candidate.text);
+}
+
+/** Price testing with its samples kept, which takes content logging. */
+const PRICE_TEST = {
+  PRICE_TEST_ENABLED: "true",
+  PRICE_TEST_TARGETS: JSON.stringify([
+    { label: "shadow", provider: "anthropic", baseUrl: "https://shadow.example/v1", model: "claude-haiku-4-5", keyEnv: "SHADOW_KEY" },
+  ]),
+  SHADOW_KEY: "sk-shadow",
+  TRANSCRIPT_CONTENT_LOGGING: "true",
+};
 
 const ATTACHMENT = { id: "a1", source: "clipboard", destination: "agent", text: `The ${SECRET} notes`, keep: true, at: 6 };
 const RESULTS = {
@@ -291,6 +326,139 @@ describe("a redact", () => {
     expect(s.storage.map.has("attachimg:a1")).toBe(false);
     expect(await s.contextText()).not.toContain("aGVsbG8=");
   });
+});
+
+describe("a redact blanks what was made from the conversation", () => {
+  /** After the redact: the source's candidates are still there, blanked, and
+   * the word only the other party said is nowhere. */
+  async function redactedOf(s: ReturnType<typeof makeSession>, source: string): Promise<void> {
+    const before = candidates(s.storage, source);
+    expect(before.join(" ")).toContain(SECRET);
+    await s.redact();
+    expect(candidates(s.storage, source)).toEqual(before.map(() => "[redacted]"));
+    expect(s.storage.holding()).toEqual([]);
+    expect(await s.reviewText()).not.toContain(SECRET);
+    expect(await s.contextText()).not.toContain(SECRET);
+  }
+
+  for (const [name, source] of [["promises", "commitments"], ["suggestions", "suggestions"]] as const) {
+    it(`covers ${name}`, async () => {
+      const s = makeSession();
+      const ws = await s.hello("pinned");
+      await s.say(ws, 1, 2, 3, 4);
+      await redactedOf(s, source);
+    });
+  }
+
+  it("covers an answer the user pulled", async () => {
+    const s = makeSession();
+    const ws = await s.hello("pinned");
+    await s.say(ws, 1, 2, 3, 4);
+    await s.frame(ws, { type: "whisper.request", session_id: SESSION_ID, ask: "next_move" });
+    await redactedOf(s, "pull");
+  });
+
+  it("covers a line an assistant pushed", async () => {
+    const s = makeSession();
+    await s.hello("pinned");
+    await s.push({ whisper_candidates: [{ text: `Mention the ${SECRET} set`, tier: "ambient" }] });
+    await redactedOf(s, "agent");
+  });
+
+  it("covers an assistant's reply", async () => {
+    const s = makeSession();
+    const ws = await s.hello("pinned");
+    await s.frame(ws, { type: "agent.message", id: "q1", text: "What did they say?", at: 1 });
+    await s.push({ replies: [{ reply_to: "q1", text: `They meant the ${SECRET} set` }] });
+    await redactedOf(s, "agent");
+  });
+
+  it("clears a suggestion that is the only thing derived", async () => {
+    const s = makeSession();
+    await s.hello("pinned");
+    await s.push({ suggestions: [{ text: `Offer the ${SECRET} notes`, outcome: "shared", dismissible: true, source_seq: 1 }] });
+    await s.redact();
+    expect(s.storage.map.get("hotstate")).toMatchObject({ latest_suggestion: null });
+    expect(s.storage.holding()).toEqual([]);
+    expect(await s.reviewText()).not.toContain(SECRET);
+    expect(await s.contextText()).not.toContain(SECRET);
+  });
+
+  it("covers the price-test samples", async () => {
+    const s = makeSession(PRICE_TEST);
+    const ws = await s.hello("pinned");
+    await s.say(ws, 1, 2, 3, 4);
+    await s.end(ws);
+    expect(s.storage.holding()).toEqual(expect.arrayContaining(["pricetest:agg", "pricetest:report"]));
+    await s.redact();
+    expect(s.storage.holding()).toEqual([]);
+    expect(s.storage.map.get("pricetest:report")).toMatchObject({ targets: [{ label: "shadow", calls: 1 }] });
+  });
+
+  it("keeps no price-test sample from a run it interrupted", async () => {
+    const s = makeSession(PRICE_TEST);
+    const ws = await s.hello("pinned");
+    await s.say(ws, 1, 2, 3);
+    let redacted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown, init?: RequestInit) => {
+        if (String(url).includes("shadow.example") && !redacted) {
+          redacted = true;
+          await s.redact();
+        }
+        return modelReply(init);
+      }),
+    );
+    await s.say(ws, 4);
+    expect(redacted).toBe(true);
+    expect(s.storage.map.get("pricetest:agg")).toMatchObject({ shadow: { calls: 1 } });
+    expect(s.storage.holding()).toEqual([]);
+  });
+});
+
+describe("a purge with price testing on", () => {
+  it("takes the price-test samples with the text, keeping the figures", async () => {
+    const s = makeSession(PRICE_TEST);
+    const ws = await s.hello("ephemeral");
+    await s.say(ws, 1, 2, 3, 4);
+    await s.end(ws);
+    expect(s.storage.holding()).toEqual([]);
+    expect(s.storage.map.get("pricetest:report")).toMatchObject({ targets: [{ label: "shadow", calls: 1 }] });
+  });
+});
+
+describe("a relayed session that ends before its hello is answered", () => {
+  for (const retention of ["pinned", "24h"] as const) {
+    it(`is still purged within the hour when the device keeps it ${retention}`, async () => {
+      const s = makeSession();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let reached!: () => void;
+      const waiting = new Promise<void>((resolve) => (reached = resolve));
+      s.registry.fetch = async (url: string) => {
+        if (!url.includes("/_entitlement")) return Response.json({ ok: true });
+        reached();
+        await gate;
+        return Response.json({ entitled: false, plan: "pro-relay" });
+      };
+      const ws = new FakeSocket();
+      ws.attachment = { identity: { kind: "user", userId: "user_1" } };
+      const greeting = s.frame(ws, {
+        type: "hello", session_id: SESSION_ID, retention, input_route: "built_in_mic", relay_only: true,
+      });
+      await waiting;
+      await s.say(ws, 1);
+      await s.end(ws);
+      expect(s.storage.holding()).not.toEqual([]);
+      release();
+      await greeting;
+      expect(s.storage.map.get("alarm:purpose")).toBe("relay_ttl");
+      expect(s.storage.alarm).toBeLessThanOrEqual(Date.now() + 60 * 60 * 1000);
+      await s.session.alarm();
+      expect(s.storage.holding()).toEqual([]);
+    });
+  }
 });
 
 describe("a model reply that arrives after its text was erased", () => {

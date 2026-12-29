@@ -51,6 +51,7 @@ import {
   mergeAgg,
   buildReport,
   type TargetAgg,
+  type PriceTestReport,
 } from "./analysis/price-test.js";
 import { deterministicFallback, generateWhisperText } from "./analysis/whisper.js";
 import { buildCandidate, tierForCommitment, ttlForTier } from "./analysis/tier.js";
@@ -996,6 +997,10 @@ export class SessionDO implements DurableObject {
         meta = current;
         meta.hosted_relay = true;
         await this.ctx.storage.put("meta", meta);
+        // Ended while the registry was being asked: the end didn't know this was
+        // a relay, so its purge is set again with the ceiling. A keep-nothing
+        // session was purged by the end itself.
+        if (meta.ended && meta.retention !== "ephemeral") await this.applyEndRetention(meta);
       }
     }
 
@@ -1304,6 +1309,7 @@ export class SessionDO implements DurableObject {
       return;
     }
     if (Math.random() >= priceTestSampleRate(this.env)) return; // sampled out — expected
+    const epoch = this.contentEpoch;
     try {
       const deltas = await runShadowPass(
         this.env,
@@ -1346,6 +1352,8 @@ export class SessionDO implements DurableObject {
         await this.notePriceTestSkipOnce(meta, "no target produced a shadow result — check each target's key secret (keyEnv)");
         return;
       }
+      // Erased while the shadow models were reading it: keep no samples.
+      if (epoch !== this.contentEpoch) for (const delta of deltas) delete delta.sample_output;
       const agg = (await this.ctx.storage.get<Record<string, TargetAgg>>("pricetest:agg")) ?? {};
       mergeAgg(agg, deltas);
       await this.ctx.storage.put("pricetest:agg", agg);
@@ -1866,6 +1874,12 @@ export class SessionDO implements DurableObject {
       if (!a.keep) await this.deleteAttachment(a.id);
     }
 
+    await this.applyEndRetention(meta);
+  }
+
+  /** What becomes of the server's copy of a session that is over: purged now,
+   * purged later, or kept. */
+  private async applyEndRetention(meta: SessionMeta): Promise<void> {
     // A relayed session on OUR deployment never outlives the ceiling, whatever
     // retention the device chose (PLAN-REMOTE.md option C). The clamp only ever
     // shortens: ephemeral still purges now.
@@ -1936,22 +1950,15 @@ export class SessionDO implements DurableObject {
       }
     }
 
-    // Redaction must cover DERIVED content too: ask and subtext candidates
-    // quote the OTHER party's words, and hot-state open_asks are OTHER's
-    // requests near-verbatim — leaving them readable via /review and
-    // /context defeated the one-tap promise the consent screen makes.
-    // Custom-category candidates can quote anyone (the user's definition
-    // decides what gets watched), so they redact too rather than guessing.
+    // Redaction must cover DERIVED content too, or /review and /context still
+    // hand out the OTHER party's words and the one-tap promise the consent
+    // screen makes is broken. Every stored candidate is blanked, whatever its
+    // source: a promise, suggestion, answer or assistant's line can repeat
+    // them as closely as an ask does.
     const candidateEntries = await this.ctx.storage.list<StoredCandidate>({ prefix: "candidate:" });
     for (const [key, entry] of candidateEntries) {
-      if (
-        entry.candidate.source === "asks" ||
-        entry.candidate.source === "subtext" ||
-        entry.candidate.source === "custom"
-      ) {
-        entry.candidate.text = "[redacted]";
-        await this.ctx.storage.put(key, entry);
-      }
+      entry.candidate.text = "[redacted]";
+      await this.ctx.storage.put(key, entry);
     }
 
     // Attachment text can quote third parties too — a window snapshot of a
@@ -1984,12 +1991,14 @@ export class SessionDO implements DurableObject {
       const hadDerived = hotState.open_asks.length > 0 ||
         (hotState.recent_commitments?.length ?? 0) > 0 ||
         (hotState.decisions?.length ?? 0) > 0 ||
-        hotState.last_commitment !== null;
+        hotState.last_commitment !== null ||
+        hotState.latest_suggestion !== null;
       if (hadDerived) {
         hotState.open_asks = [];
         hotState.recent_commitments = [];
         hotState.decisions = [];
         hotState.last_commitment = null;
+        hotState.latest_suggestion = null;
         await this.ctx.storage.put("hotstate", hotState);
       }
     }
@@ -2014,6 +2023,8 @@ export class SessionDO implements DurableObject {
     // than the cap allows.
     await this.ctx.storage.delete("decisions:seen");
     await this.ctx.storage.delete("subtext:noise");
+
+    await this.dropPriceTestSamples();
 
     meta.redacted = true;
     await this.ctx.storage.put("meta", meta);
@@ -2480,6 +2491,21 @@ export class SessionDO implements DurableObject {
     return only?.seq ?? 0;
   }
 
+  /** Price-test samples are the extractions themselves (kept only with
+   * content logging on), so they go when the text does. The figures stay. */
+  private async dropPriceTestSamples(): Promise<void> {
+    const agg = await this.ctx.storage.get<Record<string, TargetAgg>>("pricetest:agg");
+    if (agg) {
+      for (const target of Object.values(agg)) delete target.sample_output;
+      await this.ctx.storage.put("pricetest:agg", agg);
+    }
+    const report = await this.ctx.storage.get<PriceTestReport>("pricetest:report");
+    if (report) {
+      for (const target of report.targets) delete target.sample_output;
+      await this.ctx.storage.put("pricetest:report", report);
+    }
+  }
+
   private async purgeTranscript(): Promise<void> {
     this.contentEpoch++;
     const map = await this.ctx.storage.list({ prefix: "seg:" });
@@ -2519,6 +2545,7 @@ export class SessionDO implements DurableObject {
     await this.ctx.storage.delete("analysis:pending_count");
     await this.ctx.storage.delete("analysis:retry_count");
     await this.ctx.storage.delete("llm:spend_units");
+    await this.dropPriceTestSamples();
   }
 
   // ---- LLM config + per-session budget ----
