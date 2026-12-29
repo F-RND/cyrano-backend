@@ -13,6 +13,7 @@
 //  - a redact also takes the questions put to assistants and any image not yet
 //    collected;
 //  - a redact blanks every promise, suggestion, answer and assistant line;
+//  - a redact keeps only the lines that are surely the user's own;
 //  - a pull answer written across a redact reaches the asker empty;
 //  - price-test samples go with the text, on a redact and on a purge;
 //  - a relayed session that ends before its hello is answered still gets the
@@ -327,6 +328,29 @@ describe("a redact", () => {
     await s.redact();
     expect(s.storage.map.has("attachimg:a1")).toBe(false);
     expect(await s.contextText()).not.toContain("aGVsbG8=");
+  });
+});
+
+describe("a redact keeps only the lines that are surely the user's own", () => {
+  const line = (seq: number, speaker: string, text: string) => ({
+    type: "transcript",
+    segment: { session_id: SESSION_ID, seq, t_start: seq * 1000, t_end: seq * 1000 + 900, speaker, confidence: 1, text, final: true },
+  });
+
+  it("removes a line nobody could be found for, with the other person's and captured audio", async () => {
+    const s = makeSession();
+    const ws = await s.hello("pinned");
+    await s.frame(ws, line(1, "USER", "my own line"));
+    await s.frame(ws, line(2, "OTHER", `their line about ${SECRET}`));
+    await s.frame(ws, line(3, "UNKNOWN", `an unplaced line about ${SECRET}`));
+    await s.frame(ws, line(4, "SYSTEM", `a meeting line about ${SECRET}`));
+    await s.redact();
+    const stored = [1, 2, 3, 4].map((seq) => [...s.storage.map].find(([key, value]) => key.startsWith("seg:") && (value as { seq: number }).seq === seq)![1] as { text: string });
+    expect(stored.map((segment) => segment.text)).toEqual(["my own line", "[redacted]", "[redacted]", "[redacted]"]);
+    const context = await s.contextText();
+    expect(context).toContain("my own line");
+    expect(context).not.toContain("an unplaced line");
+    expect(await s.reviewText()).not.toContain("an unplaced line");
   });
 });
 

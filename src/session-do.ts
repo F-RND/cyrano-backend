@@ -1249,7 +1249,7 @@ export class SessionDO implements DurableObject {
     }
     // The session's text was erased while the model was reading it: keep none
     // of the reply. After a redact the window is still queued and is read again
-    // without the other party's lines; a closing pass has no later trigger, so
+    // without the lines that aren't the user's; a closing pass has no later trigger, so
     // it asks for that read itself. After a purge the read finds nothing.
     if (epoch !== this.contentEpoch) {
       if (force) this.analysisForcePending = true;
@@ -1990,9 +1990,10 @@ export class SessionDO implements DurableObject {
 
     const segments = await this.segmentsSince(0);
     for (const segment of segments) {
-      // SYSTEM (captured meeting/video audio) is third-party speech too, and at
-      // least as sensitive as an in-room OTHER — redact both.
-      if (segment.speaker === "OTHER" || segment.speaker === "SYSTEM") {
+      // Only a line that is surely the user's own stays. SYSTEM (captured
+      // meeting/video audio) is third-party speech as much as an in-room OTHER,
+      // and an UNKNOWN line, one nobody could be found for, may be too.
+      if (segment.speaker !== "USER") {
         segment.text = "[redacted]";
         await this.ctx.storage.put(segKey(segment.seq), segment);
       }
