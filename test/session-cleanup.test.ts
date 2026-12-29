@@ -1,0 +1,482 @@
+// Copyright 2026 Fimbriata R&D Services, LLC
+// SPDX-License-Identifier: Apache-2.0
+
+// What a session leaves behind once its text is erased or can no longer be
+// kept. Pinned here:
+//
+//  - a purge and a redact take the lists that stop an item being reported
+//    twice, which hold item text;
+//  - a model reply built from text that was erased while it was being written
+//    is not stored, and after a redact the window is read again without it;
+//  - a body that finishes arriving after the session ended or was deleted is
+//    not stored;
+//  - a redact also takes the questions put to assistants and any image not yet
+//    collected;
+//  - a session deleted with its socket open stays deleted and stores nothing
+//    more, without telling the device to stop.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SessionDO } from "../src/session-do.js";
+import type { Env } from "../src/env.js";
+
+const SESSION_ID = "sess_cleanup_1";
+/** In every line and extraction below, so one search of storage shows what is left. */
+const SECRET = "okafor";
+
+class FakeStorage {
+  readonly map = new Map<string, unknown>();
+  async get<T>(key: string): Promise<T | undefined> {
+    return structuredClone(this.map.get(key)) as T | undefined;
+  }
+  async put(key: string, value: unknown): Promise<void> {
+    this.map.set(key, structuredClone(value));
+  }
+  async delete(key: string): Promise<boolean> {
+    return this.map.delete(key);
+  }
+  async deleteAll(): Promise<void> {
+    this.map.clear();
+  }
+  async list<T>(opts: { prefix?: string; start?: string; limit?: number; reverse?: boolean } = {}): Promise<Map<string, T>> {
+    const keys = [...this.map.keys()]
+      .filter((k) => !opts.prefix || k.startsWith(opts.prefix))
+      .filter((k) => opts.start === undefined || k >= opts.start)
+      .sort();
+    if (opts.reverse) keys.reverse();
+    return new Map(keys.slice(0, opts.limit).map((k) => [k, structuredClone(this.map.get(k)) as T]));
+  }
+  async setAlarm(): Promise<void> {}
+  async deleteAlarm(): Promise<void> {}
+  async transaction<T>(fn: (txn: FakeStorage) => Promise<T>): Promise<T> {
+    return fn(this);
+  }
+  /** Keys whose value still holds the session's text. */
+  holding(): string[] {
+    return [...this.map]
+      .filter(([, value]) => JSON.stringify(value).toLowerCase().includes(SECRET))
+      .map(([key]) => key)
+      .sort();
+  }
+}
+
+class FakeSocket {
+  attachment: unknown = { identity: { kind: "operator" } };
+  readonly sent: Array<{ type: string; [k: string]: unknown }> = [];
+  serializeAttachment(v: unknown): void {
+    this.attachment = structuredClone(v);
+  }
+  deserializeAttachment(): unknown {
+    return this.attachment;
+  }
+  send(data: string): void {
+    this.sent.push(JSON.parse(data));
+  }
+  close(): void {}
+}
+
+/** Answers with whichever tool was asked for, so the single-purpose passes read it too. */
+function modelReply(init?: RequestInit): Response {
+  const name = JSON.parse(String(init?.body)).tools?.[0]?.name ?? "extract_analysis";
+  return Response.json({
+    stop_reason: "tool_use",
+    content: [
+      {
+        type: "tool_use",
+        name,
+        input: {
+          commitments: [{ text: `I will send the ${SECRET} set`, owner: "USER", inferred_deadline: null, confidence: 0.9, source_seq: 1 }],
+          asks: [{ text: `Can you send the ${SECRET} answers today?`, confidence: 0.9, source_seq: 2 }],
+          subtext: [{ label: "hesitation", text: `Unsure about the ${SECRET} set`, confidence: 0.9, source_seq: 2 }],
+          suggestions: [{ text: `Offer the ${SECRET} notes`, confidence: 0.9, source_seq: 3 }],
+          decisions: [{ text: `The ${SECRET} set counts double`, status: "decided", source_seq: 3 }],
+        },
+      },
+    ],
+    usage: { input_tokens: 10, output_tokens: 10 },
+  });
+}
+
+/** Every request body the model was sent. */
+let asked: string[] = [];
+
+function answeringModel(): void {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url: unknown, init?: RequestInit) => {
+      asked.push(String(init?.body));
+      return modelReply(init);
+    }),
+  );
+}
+
+/** A model whose first answer waits until it is released. */
+function heldModel() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let reached!: () => void;
+  const waiting = new Promise<void>((resolve) => (reached = resolve));
+  let calls = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url: unknown, init?: RequestInit) => {
+      asked.push(String(init?.body));
+      if (calls++ === 0) {
+        reached();
+        await gate;
+      }
+      return modelReply(init);
+    }),
+  );
+  return { waiting, release };
+}
+
+function makeSession() {
+  const storage = new FakeStorage();
+  const sockets: FakeSocket[] = [];
+  const ctx = {
+    storage,
+    acceptWebSocket: (ws: FakeSocket) => sockets.push(ws),
+    getWebSockets: () => sockets,
+  } as unknown as DurableObjectState;
+  const registry = { fetch: async (_input: string): Promise<Response> => Response.json({ ok: true }) };
+  /** Makes the next registry call wait: with an owner on the session, that is the spend report. */
+  function holdSpendReport() {
+    (storage.map.get("meta") as { owner_user_id?: string }).owner_user_id = "user_1";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reached!: () => void;
+    const waiting = new Promise<void>((resolve) => (reached = resolve));
+    let calls = 0;
+    registry.fetch = async () => {
+      if (calls++ === 0) {
+        reached();
+        await gate;
+      }
+      return Response.json({ ok: true });
+    };
+    return { waiting, release };
+  }
+  const env = {
+    LLM_API_KEY: "sk-OURS",
+    LLM_BASE_URL: "https://api.anthropic.com/v1",
+    LLM_MODEL: "claude-haiku-4-5",
+    AUTH_TOKEN: "op",
+    REGISTRY_DO: { get: () => registry, idFromName: (n: string) => n },
+  } as unknown as Env;
+  const session = new SessionDO(ctx, env);
+
+  async function frame(ws: FakeSocket, message: Record<string, unknown>): Promise<void> {
+    await session.webSocketMessage(ws as unknown as WebSocket, JSON.stringify(message));
+  }
+  async function hello(
+    retention: "ephemeral" | "24h" | "pinned",
+    identity: { kind: "operator" } | { kind: "user"; userId: string } = { kind: "operator" },
+  ): Promise<FakeSocket> {
+    const ws = new FakeSocket();
+    ws.attachment = { identity };
+    sockets.push(ws);
+    await frame(ws, { type: "hello", session_id: SESSION_ID, retention, input_route: "built_in_mic" });
+    return ws;
+  }
+  async function say(ws: FakeSocket, ...seqs: number[]): Promise<void> {
+    for (const seq of seqs) {
+      await frame(ws, {
+        type: "transcript",
+        segment: {
+          session_id: SESSION_ID, seq, t_start: seq * 1000, t_end: seq * 1000 + 900,
+          speaker: "OTHER", confidence: 1, text: `line ${seq} about the ${SECRET} set`, final: true,
+        },
+      });
+    }
+  }
+  async function end(ws: FakeSocket): Promise<void> {
+    await frame(ws, { type: "session.end", session_id: SESSION_ID });
+  }
+  async function redact(): Promise<void> {
+    const response = await session.fetch(new Request(`https://session/session/${SESSION_ID}/redact`, { method: "POST" }));
+    expect(response.status).toBe(200);
+  }
+  async function contextText(): Promise<string> {
+    const response = await session.fetch(new Request(`https://session/agent/sessions/${SESSION_ID}/context`));
+    expect(response.status).toBe(200);
+    return response.text();
+  }
+  async function remove(): Promise<void> {
+    const response = await session.fetch(new Request(`https://session/session/${SESSION_ID}`, { method: "DELETE" }));
+    expect(response.status).toBe(200);
+  }
+  /** A POST whose body is still arriving while `meanwhile` happens. */
+  function slowUpload(path: "attach" | "results", body: unknown, meanwhile: () => Promise<void>): Promise<Response> {
+    const route = path === "attach" ? `session/${SESSION_ID}/attach` : `agent/sessions/${SESSION_ID}/results`;
+    return session.fetch({
+      method: "POST",
+      url: `https://session/${route}`,
+      headers: new Headers(),
+      json: async () => {
+        await meanwhile();
+        return body;
+      },
+    } as unknown as Request);
+  }
+  return { session, storage, registry, holdSpendReport, hello, frame, say, end, redact, contextText, remove, slowUpload };
+}
+
+const ATTACHMENT = { id: "a1", source: "clipboard", destination: "agent", text: `The ${SECRET} notes`, keep: true, at: 6 };
+const RESULTS = {
+  decisions: [{ text: `The ${SECRET} set counts double`, status: "decided", source_seq: 1 }],
+  notes: [{ text: `Ask about ${SECRET}` }],
+};
+
+beforeEach(() => {
+  asked = [];
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  answeringModel();
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("the lists that stop repeats", () => {
+  it("go when a keep-nothing session ends", async () => {
+    const s = makeSession();
+    const ws = await s.hello("ephemeral");
+    await s.say(ws, 1, 2, 3, 4);
+    expect(s.storage.holding()).toEqual(expect.arrayContaining(["decisions:seen", "subtext:noise"]));
+    await s.end(ws);
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("go when a timed purge runs", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.say(ws, 1, 2, 3, 4);
+    await s.end(ws);
+    expect(s.storage.holding()).toEqual(expect.arrayContaining(["decisions:seen", "subtext:noise"]));
+    await s.session.alarm();
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("go when the transcript is redacted", async () => {
+    const s = makeSession();
+    const ws = await s.hello("pinned");
+    await s.say(ws, 1, 2, 3, 4);
+    await s.end(ws);
+    expect(s.storage.holding()).toEqual(expect.arrayContaining(["decisions:seen", "subtext:noise"]));
+    await s.redact();
+    expect(s.storage.map.has("decisions:seen")).toBe(false);
+    expect(s.storage.map.has("subtext:noise")).toBe(false);
+  });
+});
+
+describe("a redact", () => {
+  it("removes questions put to assistants, which carry transcript", async () => {
+    const s = makeSession();
+    const ws = await s.hello("pinned");
+    await s.frame(ws, { type: "agent.message", id: "q1", text: `CONTEXT:\nThem: the ${SECRET} set\nQUESTION:\nWhen?`, at: 1 });
+    expect(s.storage.holding()).toEqual(["agentmsg:q1"]);
+    await s.redact();
+    expect(s.storage.map.has("agentmsg:q1")).toBe(false);
+    expect(await s.contextText()).not.toContain(SECRET);
+  });
+
+  it("removes an image no assistant has collected yet", async () => {
+    const s = makeSession();
+    await s.hello("pinned");
+    const image = { ...ATTACHMENT, source: "window", image_base64: "aGVsbG8=" };
+    expect((await s.slowUpload("attach", image, async () => {})).status).toBe(200);
+    expect(s.storage.map.has("attachimg:a1")).toBe(true);
+    await s.redact();
+    expect(s.storage.map.has("attachimg:a1")).toBe(false);
+    expect(await s.contextText()).not.toContain("aGVsbG8=");
+  });
+});
+
+describe("a model reply that arrives after its text was erased", () => {
+  it("is not stored once the duration cap has ended a keep-nothing session", async () => {
+    const s = makeSession();
+    const ws = await s.hello("ephemeral");
+    await s.say(ws, 1, 2, 3);
+    const model = heldModel();
+    const tick = s.say(ws, 4);
+    await model.waiting;
+    expect(s.storage.map.get("alarm:purpose")).toBe("max_duration");
+    await s.session.alarm();
+    model.release();
+    await tick;
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("is not stored once the session is deleted", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.say(ws, 1, 2, 3);
+    const model = heldModel();
+    const tick = s.say(ws, 4);
+    await model.waiting;
+    await s.remove();
+    model.release();
+    await tick;
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("is not stored once the transcript is redacted, and the window is read again without it", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.say(ws, 1, 2, 3);
+    const model = heldModel();
+    const tick = s.say(ws, 4);
+    await model.waiting;
+    await s.redact();
+    model.release();
+    await tick;
+    expect(s.storage.holding()).toEqual([]);
+
+    await s.frame(ws, { type: "vad.state", state: "silence" });
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).toContain("[redacted]");
+    expect(asked[1]).not.toContain(SECRET);
+  });
+
+  it("is read again at once when the pass was the closing one", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.say(ws, 1, 2, 3);
+    const model = heldModel();
+    const ending = s.end(ws);
+    await model.waiting;
+    await s.redact();
+    model.release();
+    await ending;
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).not.toContain(SECRET);
+    expect(s.storage.map.has("hotstate")).toBe(true);
+  });
+
+  for (const [name, lines] of [
+    ["an answer from stored state", [1, 2, 3, 4]],
+    ["an answer from a fresh pass", [1, 2, 3]],
+  ] as const) {
+    it(`sends ${name} to the asker but does not store it`, async () => {
+      const s = makeSession();
+      const ws = await s.hello("24h");
+      await s.say(ws, ...lines);
+      const model = heldModel();
+      const request = s.frame(ws, { type: "whisper.request", session_id: SESSION_ID, ask: "open_ask" });
+      await model.waiting;
+      await s.remove();
+      model.release();
+      await request;
+      expect(ws.sent.some((m) => m.type === "whisper.answer" && m.candidate)).toBe(true);
+      expect([...s.storage.map.keys()].filter((k) => k.startsWith("candidate:"))).toEqual([]);
+    });
+  }
+});
+
+describe("text erased while the spend is being reported", () => {
+  // Reporting spend waits on the registry, between the model's reply and the
+  // store, so the check has to come after it.
+  it("is not stored by the analysis pass", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.say(ws, 1, 2, 3);
+    const report = s.holdSpendReport();
+    const tick = s.say(ws, 4);
+    await report.waiting;
+    await s.remove();
+    report.release();
+    await tick;
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  for (const [name, lines] of [
+    ["from stored state", [1, 2, 3, 4]],
+    ["from a fresh pass", [1, 2, 3]],
+  ] as const) {
+    it(`is not stored by a pull answered ${name}`, async () => {
+      const s = makeSession();
+      const ws = await s.hello("24h");
+      await s.say(ws, ...lines);
+      const report = s.holdSpendReport();
+      const request = s.frame(ws, { type: "whisper.request", session_id: SESSION_ID, ask: "open_ask" });
+      await report.waiting;
+      await s.remove();
+      report.release();
+      await request;
+      expect([...s.storage.map.keys()].filter((k) => k.startsWith("candidate:"))).toEqual([]);
+    });
+  }
+});
+
+describe("a body that finishes arriving too late", () => {
+  for (const [path, body] of [["attach", ATTACHMENT], ["results", RESULTS]] as const) {
+    it(`is refused by /${path} once the session has ended`, async () => {
+      const s = makeSession();
+      const ws = await s.hello("ephemeral");
+      await s.say(ws, 1);
+      const response = await s.slowUpload(path, body, () => s.end(ws));
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: "session_ended" });
+      expect(s.storage.holding()).toEqual([]);
+    });
+
+    it(`is refused by /${path} once the session is deleted`, async () => {
+      const s = makeSession();
+      await s.hello("24h");
+      const response = await s.slowUpload(path, body, () => s.remove());
+      expect(response.status).toBe(404);
+      expect(s.storage.holding()).toEqual([]);
+    });
+
+    it(`is not read by /${path} for a session that doesn't exist yet`, async () => {
+      // Otherwise the body could be held open until someone else created the
+      // session, past the ownership check made when the request arrived.
+      const s = makeSession();
+      let read = false;
+      const response = await s.slowUpload(path, body, async () => {
+        read = true;
+      });
+      expect(response.status).toBe(404);
+      expect(read).toBe(false);
+    });
+  }
+});
+
+describe("a session deleted while its socket is open", () => {
+  it("is not written back by the closing analysis", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.say(ws, 1, 2, 3);
+    const model = heldModel();
+    const ending = s.end(ws);
+    await model.waiting;
+    await s.remove();
+    model.release();
+    await ending;
+    expect(s.storage.map.has("meta")).toBe(false);
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("stores nothing more, without telling a recording device to stop", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.remove();
+    const sent = ws.sent.length;
+    await s.say(ws, 1);
+    await s.frame(ws, { type: "agent.message", id: "q1", text: `About the ${SECRET} set`, at: 1 });
+    expect(ws.sent.length).toBe(sent);
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("is not written back by a hello still waiting on the registry", async () => {
+    const s = makeSession();
+    s.registry.fetch = async (input: string) => {
+      if (input.includes("/_entitlement")) return Response.json({ entitled: false, plan: "pro-relay" });
+      await s.remove();
+      return Response.json({ ok: true });
+    };
+    await s.hello("24h", { kind: "user", userId: "user_1" });
+    expect(s.storage.map.has("meta")).toBe(false);
+  });
+});

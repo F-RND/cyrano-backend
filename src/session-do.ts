@@ -674,7 +674,11 @@ export class SessionDO implements DurableObject {
       message.type !== "session.live_visibility"
     ) {
       const meta = await this.getMeta();
-      if (meta?.ended) {
+      // No meta: the session was deleted with this socket still open. Store
+      // nothing, and say nothing: the apps stop recording on `session_ended`,
+      // which a delete made on another device must not do.
+      if (!meta) return;
+      if (meta.ended) {
         this.send(ws, { type: "error", code: "session_ended", message: "Session has ended; start a new session." });
         return;
       }
@@ -986,9 +990,13 @@ export class SessionDO implements DurableObject {
       // Re-read: a frame delivered during the registry fetches above may have
       // changed the meta (hidden the session, say), and writing this older
       // copy back would undo it.
-      meta = (await this.getMeta()) ?? meta;
-      meta.hosted_relay = true;
-      await this.ctx.storage.put("meta", meta);
+      const current = await this.getMeta();
+      // Gone means deleted during those fetches: don't bring it back.
+      if (current) {
+        meta = current;
+        meta.hosted_relay = true;
+        await this.ctx.storage.put("meta", meta);
+      }
     }
 
     // Re-persist to record the authoritative userEntitled resolved above (the
@@ -1050,6 +1058,14 @@ export class SessionDO implements DurableObject {
    * transient LLM failure leaves a window queued; a forced (session-end) pass
    * ignores it. In-memory — a hibernation wake merely retries a touch early. */
   private analysisRetryNotBefore = 0;
+  /**
+   * Counts erasures of this session's text: a purge, a redact, a delete. A
+   * model call holds nothing back while it runs, so one of those can land in
+   * the middle of it, and what comes back was built from text that is gone.
+   * Whoever calls a model and then stores compares this from before the call.
+   * In-memory is enough: an eviction takes the in-flight call with it.
+   */
+  private contentEpoch = 0;
 
   private async maybeRunAnalysis(force = false): Promise<void> {
     if (force) this.analysisForcePending = true;
@@ -1076,6 +1092,7 @@ export class SessionDO implements DurableObject {
   }
 
   private async runAnalysisPass(force = false): Promise<void> {
+    const epoch = this.contentEpoch;
     const pending = (await this.ctx.storage.get<number>("analysis:pending_count")) ?? 0;
     if (pending === 0 && !force) return;
     // A window held after a transient LLM failure stays queued; honor its
@@ -1198,6 +1215,14 @@ export class SessionDO implements DurableObject {
       console.error(
         `analysis pass "combined" failed (status=${combined.failure.status ?? "none"}, retryable=${isRetryableFailure(combined.failure)}): ${combined.failure.message}`,
       );
+    }
+    // The session's text was erased while the model was reading it: keep none
+    // of the reply. After a redact the window is still queued and is read again
+    // without the other party's lines; a closing pass has no later trigger, so
+    // it asks for that read itself. After a purge the read finds nothing.
+    if (epoch !== this.contentEpoch) {
+      if (force) this.analysisForcePending = true;
+      return;
     }
 
     // A transiently failed pass (cold model, 429, timeout) means these segments
@@ -1607,6 +1632,9 @@ export class SessionDO implements DurableObject {
   }
 
   private async handleWhisperRequest(ws: WebSocket, message: ClientWhisperRequestMessage): Promise<void> {
+    // If the session's text is erased while the model writes, the asker still
+    // gets the answer, but it isn't stored (see contentEpoch).
+    const epoch = this.contentEpoch;
     const hotState = await this.getHotState();
     const fact = this.factForAsk(hotState, message.ask);
     const config = this.llmConfig();
@@ -1632,7 +1660,7 @@ export class SessionDO implements DurableObject {
         sourceSeq: fact.sourceSeq,
         kind: `pull-${message.ask}`,
       });
-      await this.storeCandidate(candidate);
+      if (epoch === this.contentEpoch) await this.storeCandidate(candidate);
       this.send(ws, {
         type: "whisper.answer",
         session_id: message.session_id,
@@ -1693,7 +1721,7 @@ export class SessionDO implements DurableObject {
       sourceSeq: recentWindow[recentWindow.length - 1]?.seq ?? 0,
       kind: `pull-${message.ask}`,
     });
-    await this.storeCandidate(candidate);
+    if (epoch === this.contentEpoch) await this.storeCandidate(candidate);
     this.send(ws, {
       type: "whisper.answer",
       session_id: message.session_id,
@@ -1798,8 +1826,11 @@ export class SessionDO implements DurableObject {
     });
     // Re-read: the flush above can wait on the model for seconds, and a frame
     // that arrived meanwhile (the user hiding the session) must not be undone
-    // by writing back the meta from before it.
-    await this.endSessionInternal((await this.getMeta()) ?? meta);
+    // by writing back the meta from before it. No meta at all means the session
+    // was deleted meanwhile, and writing the old one would bring it back.
+    const current = await this.getMeta();
+    if (!current) return;
+    await this.endSessionInternal(current);
   }
 
   /** Shared by the client's session.end and the max-duration alarm. */
@@ -1893,6 +1924,7 @@ export class SessionDO implements DurableObject {
   private async handleRedact(): Promise<Response> {
     const meta = await this.getMeta();
     if (!meta) return new Response("not found", { status: 404 });
+    this.contentEpoch++;
 
     const segments = await this.segmentsSince(0);
     for (const segment of segments) {
@@ -1928,6 +1960,9 @@ export class SessionDO implements DurableObject {
     // user's own tool, not third-party speech.)
     for (const a of await this.listAttachments()) {
       a.text = "[redacted]";
+      // An image not yet delivered shows the same words.
+      a.has_image = false;
+      await this.ctx.storage.delete(`attachimg:${a.id}`);
       await this.ctx.storage.put(`attach:${a.id}`, a);
     }
 
@@ -1967,9 +2002,32 @@ export class SessionDO implements DurableObject {
     }
     await this.ctx.storage.delete("agentnotes:count");
 
+    // A question to an assistant carries a transcript excerpt, the other
+    // party's lines included. It goes whole: blanked, it would still be handed
+    // out as a question to answer.
+    for (const message of await this.listAgentMessages()) {
+      await this.ctx.storage.delete(`agentmsg:${message.id}`);
+    }
+
+    // The lists that stop an item being reported twice hold its text, so they
+    // go too. The worst that follows is a repeat, or one more hesitation note
+    // than the cap allows.
+    await this.ctx.storage.delete("decisions:seen");
+    await this.ctx.storage.delete("subtext:noise");
+
     meta.redacted = true;
     await this.ctx.storage.put("meta", meta);
     return Response.json({ redacted: true });
+  }
+
+  /** The meta of a session that can take something pushed to it over HTTP, or
+   * the refusal to send. The same rule the socket path enforces: data landing
+   * after the session ended would outlive every purge alarm. */
+  private async openSessionMeta(): Promise<SessionMeta | Response> {
+    const meta = await this.getMeta();
+    if (!meta) return new Response("not found", { status: 404 });
+    if (meta.ended) return Response.json({ error: "session_ended" }, { status: 409 });
+    return meta;
   }
 
   /**
@@ -1982,13 +2040,8 @@ export class SessionDO implements DurableObject {
    * good manners.
    */
   private async handleAttach(request: Request): Promise<Response> {
-    let meta = await this.getMeta();
-    if (!meta) return new Response("not found", { status: 404 });
-    if (meta.ended) {
-      // Same rule as handleAgentResults: data landing after the session
-      // ended would outlive every purge alarm.
-      return Response.json({ error: "session_ended" }, { status: 409 });
-    }
+    const before = await this.openSessionMeta();
+    if (before instanceof Response) return before;
 
     let raw: unknown;
     try {
@@ -1996,6 +2049,11 @@ export class SessionDO implements DurableObject {
     } catch {
       return Response.json({ error: "invalid_json" }, { status: 400 });
     }
+
+    // Asked again: nothing is held back while a body is arriving, so the
+    // session can end or be deleted in that time.
+    const meta = await this.openSessionMeta();
+    if (meta instanceof Response) return meta;
 
     const result = sanitizeAttachment(raw);
     if (!result.ok) {
@@ -2016,8 +2074,6 @@ export class SessionDO implements DurableObject {
     if (imageBase64) {
       await this.ctx.storage.put(`attachimg:${attachment.id}`, imageBase64);
     }
-    // Re-read: frames may have changed the meta while the body was arriving.
-    meta = (await this.getMeta()) ?? meta;
     meta.last_activity_at = Date.now();
     await this.ctx.storage.put("meta", meta);
 
@@ -2222,13 +2278,8 @@ export class SessionDO implements DurableObject {
    * between "our LLM call found this" and "the agent posted this".
    */
   private async handleAgentResults(request: Request): Promise<Response> {
-    const meta = await this.getMeta();
-    if (!meta) return new Response("not found", { status: 404 });
-    if (meta.ended) {
-      // Same retention rule the WS path enforces: data pushed after the
-      // session ended would outlive every purge alarm.
-      return Response.json({ error: "session_ended" }, { status: 409 });
-    }
+    const before = await this.openSessionMeta();
+    if (before instanceof Response) return before;
 
     let payload: AgentResultsPayload;
     try {
@@ -2236,6 +2287,10 @@ export class SessionDO implements DurableObject {
     } catch {
       return Response.json({ error: "invalid_json" }, { status: 400 });
     }
+
+    // Asked again after the body, as in handleAttach.
+    const meta = await this.openSessionMeta();
+    if (meta instanceof Response) return meta;
 
     const triggeredBySeq = await this.lastStoredSeq();
 
@@ -2360,6 +2415,7 @@ export class SessionDO implements DurableObject {
   }
 
   private async handlePurge(): Promise<Response> {
+    this.contentEpoch++;
     await this.ctx.storage.deleteAll();
     await this.ctx.storage.deleteAlarm();
     return Response.json({ purged: true });
@@ -2425,6 +2481,7 @@ export class SessionDO implements DurableObject {
   }
 
   private async purgeTranscript(): Promise<void> {
+    this.contentEpoch++;
     const map = await this.ctx.storage.list({ prefix: "seg:" });
     for (const key of map.keys()) {
       await this.ctx.storage.delete(key);
@@ -2455,6 +2512,9 @@ export class SessionDO implements DurableObject {
     }
     await this.ctx.storage.delete("agentnotes:count");
     await this.ctx.storage.delete("hotstate");
+    // Both hold item text, lower-cased, to stop repeats within a session.
+    await this.ctx.storage.delete("decisions:seen");
+    await this.ctx.storage.delete("subtext:noise");
     await this.ctx.storage.delete("analysis:cursor");
     await this.ctx.storage.delete("analysis:pending_count");
     await this.ctx.storage.delete("analysis:retry_count");
