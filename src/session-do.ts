@@ -568,6 +568,11 @@ export class SessionDO implements DurableObject {
     if (request.method === "POST" && url.pathname.endsWith("/redact")) {
       return this.handleRedact();
     }
+    // A POST, not a DELETE: every DELETE on a session purges it, here and on
+    // every older server a newer app may be pointed at.
+    if (request.method === "POST" && url.pathname.endsWith("/notes/delete")) {
+      return this.handleDeleteNotes(request);
+    }
     // Opt-in context attachments (clipboard / window-snapshot text, agent
     // images). REST rather than a WS frame: the deliberate user action wants
     // a synchronous ack, an old backend answers 404 instead of silently
@@ -2478,6 +2483,32 @@ export class SessionDO implements DurableObject {
       // socket count is the honest signal for "did this reach the device".
       connected_clients: this.ctx.getWebSockets().length,
     });
+  }
+
+  /**
+   * Takes away notes an assistant filed, by id, when the person deletes them in
+   * the app. A session that isn't here has none left, so that is a 200 too: a
+   * 404 tells the app this server has no such route and still has the note.
+   */
+  private async handleDeleteNotes(request: Request): Promise<Response> {
+    let body: { ids?: unknown } | null;
+    try {
+      body = (await request.json()) as { ids?: unknown } | null;
+    } catch {
+      return Response.json({ error: "invalid_json" }, { status: 400 });
+    }
+    const ids = Array.isArray(body?.ids) ? body.ids.filter((id): id is string => typeof id === "string") : [];
+    if (ids.length === 0) return Response.json({ error: "no_ids" }, { status: 400 });
+
+    let deleted = 0;
+    for (const id of ids.slice(0, MAX_AGENT_NOTES_PER_SESSION)) {
+      if (await this.ctx.storage.delete(`agentnote:${id}`)) deleted++;
+    }
+    if (deleted > 0) {
+      const count = (await this.ctx.storage.get<number>("agentnotes:count")) ?? 0;
+      await this.ctx.storage.put("agentnotes:count", Math.max(0, count - deleted));
+    }
+    return Response.json({ deleted });
   }
 
   private async handlePurge(): Promise<Response> {

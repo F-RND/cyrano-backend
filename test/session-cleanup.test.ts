@@ -15,6 +15,7 @@
 //  - a redact blanks every promise, suggestion, answer and assistant line;
 //  - a redact keeps only the lines that are surely the user's own;
 //  - a line once redacted stays redacted when it is sent again;
+//  - a filed note the owner deletes is gone, and only that one;
 //  - a pull answer written across a redact reaches the asker empty;
 //  - price-test samples go with the text, on a redact and on a purge;
 //  - a relayed session that ends before its hello is answered still gets the
@@ -996,5 +997,36 @@ describe("a session deleted while its socket is open", () => {
     };
     await s.hello("24h", { kind: "user", userId: "user_1" });
     expect(s.storage.map.has("meta")).toBe(false);
+  });
+});
+
+describe("a filed note the owner deletes", () => {
+  const forget = (s: ReturnType<typeof makeSession>, body: unknown) =>
+    s.session.fetch(
+      new Request(`https://session/session/${SESSION_ID}/notes/delete`, { method: "POST", body: JSON.stringify(body) }),
+    );
+  const notes = async (s: ReturnType<typeof makeSession>) =>
+    (JSON.parse(await s.contextText()) as { session_notes: { id: string; text: string }[] }).session_notes;
+
+  it("is gone, and the session and its other notes stay", async () => {
+    const s = makeSession();
+    const ws = await s.hello("pinned");
+    await s.say(ws, 1);
+    await s.push({ notes: [{ text: `call back about the ${SECRET} set` }, { text: "bring the charger" }] });
+    // By text: two notes filed in the same millisecond list in either order.
+    const doomed = (await notes(s)).find((note) => note.text.includes(SECRET))!;
+    const response = await forget(s, { ids: [doomed.id, "no-such-note"] });
+    expect(await response.json()).toEqual({ deleted: 1 });
+    expect((await notes(s)).map((note) => note.text)).toEqual(["bring the charger"]);
+    expect([...s.storage.map.keys()].filter((key) => key.startsWith("agentnote:"))).toHaveLength(1);
+    expect(s.storage.map.get("agentnotes:count")).toBe(1);
+    expect(s.storage.map.has("meta")).toBe(true);
+  });
+
+  it("answers 200 for a session that is not there, and refuses a request naming nothing", async () => {
+    const s = makeSession();
+    expect((await forget(s, { ids: ["gone"] })).status).toBe(200);
+    expect((await forget(s, { ids: [] })).status).toBe(400);
+    expect((await forget(s, {})).status).toBe(400);
   });
 });
