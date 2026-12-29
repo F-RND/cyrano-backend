@@ -13,9 +13,11 @@
 //  - a redact also takes the questions put to assistants and any image not yet
 //    collected;
 //  - a redact blanks every promise, suggestion, answer and assistant line;
+//  - a pull answer written across a redact reaches the asker empty;
 //  - price-test samples go with the text, on a redact and on a purge;
 //  - a relayed session that ends before its hello is answered still gets the
-//    server's ceiling on how long it is kept;
+//    server's ceiling on how long it is kept, whatever a second socket knows,
+//    and so does one whose end was cut off before its purge was set;
 //  - a session deleted with its socket open stays deleted and stores nothing
 //    more, without telling the device to stop.
 
@@ -461,6 +463,217 @@ describe("a relayed session that ends before its hello is answered", () => {
   }
 });
 
+describe("a relayed session with a second socket that never heard it was relayed", () => {
+  function held() {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reached!: () => void;
+    const waiting = new Promise<void>((resolve) => (reached = resolve));
+    return { waiting, release, hold: () => (reached(), gate) };
+  }
+
+  for (const retention of ["pinned", "24h"] as const) {
+    it(`keeps the hour's limit on a session the device keeps ${retention}`, async () => {
+      const s = makeSession();
+      const relayPlan = held();
+      const costReport = held();
+      let lookups = 0;
+      s.registry.fetch = async (url: string) => {
+        if (url.includes("/_entitlement")) {
+          // The first socket's lookup fails, so it never learns of the relay.
+          if (lookups++ === 0) throw new Error("registry unavailable");
+          await relayPlan.hold();
+          return Response.json({ entitled: false, plan: "pro-relay" });
+        }
+        if (url.includes("/_session_cost")) await costReport.hold();
+        return Response.json({ ok: true });
+      };
+      const socket = () => {
+        const ws = new FakeSocket();
+        ws.attachment = { identity: { kind: "user", userId: "user_1" } };
+        return ws;
+      };
+      const greeting = { type: "hello", session_id: SESSION_ID, retention, input_route: "built_in_mic" };
+      const first = socket();
+      await s.frame(first, greeting);
+      const second = socket();
+      const relayed = s.frame(second, { ...greeting, relay_only: true });
+      await relayPlan.waiting;
+      const ending = s.end(first);
+      await costReport.waiting;
+      relayPlan.release();
+      await relayed;
+      // A frame from the first socket puts what it knows back on the instance,
+      // where it never heard of the relay. Without this line the test passes
+      // without the fix.
+      await s.frame(first, { type: "vad.state", state: "silence" });
+      costReport.release();
+      await ending;
+      expect(s.storage.map.get("alarm:purpose")).toBe("relay_ttl");
+      expect(s.storage.alarm).toBeLessThanOrEqual(Date.now() + 60 * 60 * 1000);
+    });
+  }
+
+  it("looks up the plan when the other socket has its own model key", async () => {
+    const { lookups, second, s } = await crossed({ llm_api_key: "sk-THEIRS" }, { relay_only: true });
+    expect(lookups()).toBe(1);
+    // Nor is the other socket's key kept for this one.
+    expect(keptKey(second)).toBeNull();
+    await s.end(second);
+    expect(s.storage.map.get("alarm:purpose")).toBe("relay_ttl");
+  });
+
+  it("keeps a socket's own key when the other socket has none", async () => {
+    const { second } = await crossed({}, { llm_api_key: "sk-THEIRS" });
+    expect(keptKey(second)).toBe("sk-THEIRS");
+  });
+
+  it("does not refuse an own-key socket for the other socket's lapsed plan", async () => {
+    const lapsed = { entitled: false, plan: "pro-plus" };
+    const { second } = await crossed({}, { llm_api_key: "sk-THEIRS" }, lapsed);
+    expect(kept(second)).toMatchObject({ userEntitled: true, relayOnly: false });
+  });
+
+  it("keeps an own-key socket relay-only when the other socket is not", async () => {
+    const paid = { entitled: true, plan: "pro-plus" };
+    const { second } = await crossed({}, { llm_api_key: "sk-THEIRS", relay_only: true }, paid);
+    expect(kept(second)).toMatchObject({ userEntitled: false, relayOnly: true });
+  });
+
+  /** Two sockets on one session, with a frame from the first delivered while
+   * the second's hello is still waiting on the registry. */
+  async function crossed(
+    firstHello: Record<string, unknown>,
+    secondHello: Record<string, unknown>,
+    plan: { entitled: boolean; plan: string } = { entitled: false, plan: "pro-relay" },
+  ) {
+    const s = makeSession();
+    const active = held();
+    let count = 0;
+    let holdActive = false;
+    s.registry.fetch = async (url: string) => {
+      if (url.includes("/_active") && holdActive) await active.hold();
+      if (url.includes("/_entitlement")) {
+        count++;
+        return Response.json(plan);
+      }
+      return Response.json({ ok: true });
+    };
+    const socket = () => {
+      const ws = new FakeSocket();
+      ws.attachment = { identity: { kind: "user", userId: "user_1" } };
+      return ws;
+    };
+    const greeting = { type: "hello", session_id: SESSION_ID, retention: "pinned", input_route: "built_in_mic" };
+    const first = socket();
+    await s.frame(first, { ...greeting, ...firstHello });
+    count = 0;
+    holdActive = true;
+    const second = socket();
+    const hello = s.frame(second, { ...greeting, ...secondHello });
+    await active.waiting;
+    // Puts what the first socket knows back on the instance.
+    await s.frame(first, { type: "vad.state", state: "silence" });
+    active.release();
+    await hello;
+    return { s, second, lookups: () => count };
+  }
+
+  function kept(ws: FakeSocket) {
+    return (ws.attachment as { runtime: { clientLlmApiKey: string | null; userEntitled: boolean; relayOnly: boolean } })
+      .runtime;
+  }
+  function keptKey(ws: FakeSocket): string | null {
+    return kept(ws).clientLlmApiKey;
+  }
+});
+
+describe("a relayed session whose end never finishes", () => {
+  /** Ends a session with the spend report never returning, as when the object
+   * is reset under it. */
+  async function cutOff(plan: string, retention: "ephemeral" | "pinned" = "pinned") {
+    const s = makeSession();
+    s.registry.fetch = async (url: string) =>
+      url.includes("/_entitlement") ? Response.json({ entitled: false, plan }) : Response.json({ ok: true });
+    const ws = new FakeSocket();
+    ws.attachment = { identity: { kind: "user", userId: "user_1" } };
+    await s.frame(ws, {
+      type: "hello", session_id: SESSION_ID, retention, input_route: "built_in_mic",
+      max_duration_ms: 4 * 60 * 60 * 1000,
+    });
+    await s.say(ws, 1, 2);
+    let reached!: () => void;
+    const waiting = new Promise<void>((resolve) => (reached = resolve));
+    s.registry.fetch = () => (reached(), new Promise<Response>(() => {}));
+    void s.end(ws);
+    await waiting;
+    return s;
+  }
+
+  it("has its hour running from the end, not from the duration cap", async () => {
+    const s = await cutOff("pro-relay");
+    expect(s.storage.map.get("alarm:purpose")).toBe("relay_ttl");
+    expect(s.storage.alarm).toBeLessThanOrEqual(Date.now() + 60 * 60 * 1000);
+    await s.session.alarm();
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("is due within a minute when the device keeps nothing", async () => {
+    const s = await cutOff("pro-relay", "ephemeral");
+    expect(s.storage.alarm).toBeLessThanOrEqual(Date.now() + 60 * 1000);
+    await s.session.alarm();
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("is purged by a duration alarm an older version left on it, pinned or not", async () => {
+    const s = await cutOff("pro-relay");
+    s.storage.map.set("alarm:purpose", "max_duration");
+    await s.session.alarm();
+    expect(s.storage.holding()).toEqual([]);
+  });
+
+  it("leaves a pinned session that was not relayed", async () => {
+    const s = await cutOff("pro-plus");
+    expect(s.storage.map.get("alarm:purpose")).toBe("max_duration");
+    await s.session.alarm();
+    expect(s.storage.holding()).not.toEqual([]);
+  });
+});
+
+describe("a person's own model key with price testing on", () => {
+  it("keeps their text off the test providers when another socket speaks mid-pass", async () => {
+    const s = makeSession(PRICE_TEST);
+    const own = new FakeSocket();
+    await s.frame(own, {
+      type: "hello", session_id: SESSION_ID, retention: "24h", input_route: "built_in_mic", llm_api_key: "sk-THEIRS",
+    });
+    const other = await s.hello("24h");
+    await s.say(own, 1, 2, 3);
+    const urls: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reached!: () => void;
+    const waiting = new Promise<void>((resolve) => (reached = resolve));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown, init?: RequestInit) => {
+        urls.push(String(url));
+        if (urls.length === 1) {
+          reached();
+          await gate;
+        }
+        return modelReply(init);
+      }),
+    );
+    const tick = s.say(own, 4);
+    await waiting;
+    await s.frame(other, { type: "vad.state", state: "speech" });
+    release();
+    await tick;
+    expect(urls.filter((url) => url.includes("shadow.example"))).toEqual([]);
+  });
+});
+
 describe("a frame delivered while a relay-only hello is asking the registry", () => {
   for (const [during, lookupFails] of [["/_active", false], ["/_entitlement", true]] as const) {
     it(`leaves the session relay-only when it lands during ${during}`, async () => {
@@ -575,7 +788,69 @@ describe("a model reply that arrives after its text was erased", () => {
       expect(ws.sent.some((m) => m.type === "whisper.answer" && m.candidate)).toBe(true);
       expect([...s.storage.map.keys()].filter((k) => k.startsWith("candidate:"))).toEqual([]);
     });
+
+    it(`sends the asker nothing from ${name} once a redact lands`, async () => {
+      const s = makeSession();
+      const ws = await s.hello("24h");
+      await s.say(ws, ...lines);
+      const callsBefore = asked.length;
+      const model = heldModel();
+      const request = s.frame(ws, { type: "whisper.request", session_id: SESSION_ID, ask: "open_ask" });
+      await model.waiting;
+      await s.redact();
+      model.release();
+      await request;
+      const answers = ws.sent.filter((m) => m.type === "whisper.answer");
+      expect(answers.length).toBeGreaterThan(0);
+      expect(answers.map((m) => m.candidate)).toEqual(answers.map(() => null));
+      // The line the first pass found is not sent to the model a second time.
+      expect(asked.length - callsBefore).toBe(1);
+    });
   }
+
+  it("sends the asker nothing when the session is deleted and then redacted", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.say(ws, 1, 2, 3, 4);
+    const model = heldModel();
+    const request = s.frame(ws, { type: "whisper.request", session_id: SESSION_ID, ask: "open_ask" });
+    await model.waiting;
+    await s.remove();
+    const response = await s.session.fetch(new Request(`https://session/session/${SESSION_ID}/redact`, { method: "POST" }));
+    expect(response.status).toBe(404);
+    model.release();
+    await request;
+    const answers = ws.sent.filter((m) => m.type === "whisper.answer");
+    expect(answers.length).toBeGreaterThan(0);
+    expect(answers.every((m) => !m.candidate)).toBe(true);
+  });
+
+  it("sends nothing when the redact lands during the second call of a fresh pass", async () => {
+    const s = makeSession();
+    const ws = await s.hello("24h");
+    await s.say(ws, 1, 2, 3);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reached!: () => void;
+    const waiting = new Promise<void>((resolve) => (reached = resolve));
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (++calls === 2) {
+          reached();
+          await gate;
+        }
+        return modelReply(init);
+      }),
+    );
+    const request = s.frame(ws, { type: "whisper.request", session_id: SESSION_ID, ask: "open_ask" });
+    await waiting;
+    await s.redact();
+    release();
+    await request;
+    expect(ws.sent.filter((m) => m.type === "whisper.answer" && m.candidate)).toEqual([]);
+  });
 });
 
 describe("text erased while the spend is being reported", () => {
