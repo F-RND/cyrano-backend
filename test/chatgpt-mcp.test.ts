@@ -316,7 +316,7 @@ describe("Empty reads explain themselves", () => {
     expect(inactiveDetail("session_expired")).toMatch(/retention/i);
     // None of them may read as "the user has no sessions" — that conclusion is
     // what sent the reporting assistant off to third-party transcripts.
-    for (const reason of ["never_relayed", "no_active_session", "session_expired"] as const) {
+    for (const reason of ["never_relayed", "no_active_session", "session_expired", "live_hidden"] as const) {
       expect(inactiveDetail(reason).length).toBeGreaterThan(40);
     }
   });
@@ -334,6 +334,7 @@ describe("Empty reads explain themselves", () => {
       "never_relayed",
       "no_active_session",
       "session_expired",
+      "live_hidden",
     ]);
     // The workflow tool returns the same vocabulary when it comes back empty.
     const workflowSchema = chatGPTMCPTesting.workflowTool.outputSchema;
@@ -1017,6 +1018,7 @@ describe("cyrano_workflow text comes from src/mcp/workflows.json", () => {
       "never_relayed",
       "no_active_session",
       "session_expired",
+      "live_hidden",
       "device_unreachable",
       "device_timed_out",
       "too_many_requests",
@@ -1113,6 +1115,93 @@ describe("cyrano_workflow over the live session and over a tag", () => {
       directive: expect.stringMatching(/^\(No Cyrano session is being relayed right now/),
     });
     expect((result.directive as string).endsWith(`\n\n${renderWorkflow("lecture_recap", null)!.text}`)).toBe(true);
+  });
+
+  /** What the session's DO answers while the user hides it, with whatever they
+   * sent to an assistant on purpose. */
+  const hiddenContext = (sent: Record<string, unknown> = {}) => ({
+    session_id: SESSION,
+    retention: "24h",
+    ended: false,
+    live_hidden: true,
+    recent_segments: [],
+    hot_state: null,
+    session_notes: [],
+    agent_messages: [],
+    attachments: [],
+    ...sent,
+  });
+  const QUESTION = { id: "q1", text: "What is the capital of Peru?", at: 5, answered: false };
+  const PAGE = { id: "a1", source: "clipboard", text: "the page I mean", at: 6 };
+
+  it("answers the live read of a hidden session with the reason and only what the user sent", async () => {
+    const { env } = fakeEnv({ ...LIVE, session: () => Response.json(hiddenContext({ agent_messages: [QUESTION], attachments: [PAGE] })) });
+    const result = await callTool(env, "cyrano_get_live_context", { search: "Krebs cycle" });
+    expect(result).toEqual({
+      active: false,
+      context: { agent_messages: [QUESTION], attachments: [PAGE] },
+      writable: false,
+      reason: "live_hidden",
+      detail: "A session may be running, but the user has hidden live sessions from assistants. They can change that in Cyrano: Settings, Plan & Privacy, Show the live session to connected assistants. Don't treat this as an error.",
+      account: ACCOUNT,
+    });
+  });
+
+  it("gives a workflow over a hidden session the same answer, and no task to run on nothing", async () => {
+    for (const workflow of CONTEXT_WORKFLOWS) {
+      const { env, sessionReads } = fakeEnv({ ...LIVE, session: () => Response.json(hiddenContext()) });
+      const result = await callTool(env, "cyrano_workflow", { workflow });
+      expect(result).toEqual({
+        reason: "live_hidden",
+        account: ACCOUNT,
+        directive: `(${chatGPTMCPTesting.inactiveDetail("live_hidden")} There is no context to run this workflow on: relay that to the user, and don't do the workflow from nothing.)`,
+      });
+      expect(sessionReads).toHaveLength(1);
+    }
+  });
+
+  it("passes on what the user sent when a workflow's read was its only delivery", async () => {
+    const { env } = fakeEnv({ ...LIVE, session: () => Response.json(hiddenContext({ attachments: [PAGE] })) });
+    const directive = (await callTool(env, "cyrano_workflow", { workflow: "review" })).directive as string;
+    expect(directive).toContain(JSON.stringify({ agent_messages: [], attachments: [PAGE] }));
+  });
+
+  it("drops the first read when the session is hidden before the second", async () => {
+    const { env, sessionReads } = fakeEnv({
+      ...LIVE,
+      session: (url) => Response.json(
+        url.searchParams.has("around_seq") ? hiddenContext() : { ...FIRST, attachments: [PAGE] },
+      ),
+    });
+    const result = await callTool(env, "cyrano_workflow", { workflow: "review" });
+    expect(sessionReads).toHaveLength(2);
+    expect(result.reason).toBe("live_hidden");
+    expect(result.directive).not.toMatch(/Krebs|[Mm]idterm/);
+    expect(result.directive).toContain("the page I mean");
+  });
+
+  it("passes on what either read delivered when the session is hidden between them", async () => {
+    // Deliveries happen once: the kept page's image came with the first read
+    // only, and the second read is the only one that has the late items.
+    const withImage = { ...PAGE, image_base64: "aW1hZ2U=" };
+    // The first read also lists a question answered since, which the hidden
+    // session no longer does.
+    const late = { id: "a2", source: "clipboard", text: "sent a moment later", at: 7 };
+    const lateQuestion = { ...QUESTION, id: "q2", text: "And of Chile?" };
+    const { env } = fakeEnv({
+      ...LIVE,
+      session: (url) => Response.json(
+        url.searchParams.has("around_seq")
+          ? hiddenContext({ agent_messages: [lateQuestion], attachments: [PAGE, late] })
+          : { ...FIRST, agent_messages: [QUESTION], attachments: [withImage] },
+      ),
+    });
+    const result = await callTool(env, "cyrano_workflow", { workflow: "review" });
+    expect(result.reason).toBe("live_hidden");
+    expect(result.directive).not.toMatch(/Krebs|[Mm]idterm/);
+    expect(result.directive).toContain(
+      JSON.stringify({ agent_messages: [lateQuestion], attachments: [withImage, late] }),
+    );
   });
 
   it("runs every one-shot workflow over the tag's rollup when given a tag, never the live session", async () => {
