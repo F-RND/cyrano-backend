@@ -51,6 +51,7 @@ import {
   mergeAgg,
   buildReport,
   type TargetAgg,
+  type PriceTestReport,
 } from "./analysis/price-test.js";
 import { deterministicFallback, generateWhisperText } from "./analysis/whisper.js";
 import { buildCandidate, tierForCommitment, ttlForTier } from "./analysis/tier.js";
@@ -674,7 +675,11 @@ export class SessionDO implements DurableObject {
       message.type !== "session.live_visibility"
     ) {
       const meta = await this.getMeta();
-      if (meta?.ended) {
+      // No meta: the session was deleted with this socket still open. Store
+      // nothing, and say nothing: the apps stop recording on `session_ended`,
+      // which a delete made on another device must not do.
+      if (!meta) return;
+      if (meta.ended) {
         this.send(ws, { type: "error", code: "session_ended", message: "Session has ended; start a new session." });
         return;
       }
@@ -918,8 +923,21 @@ export class SessionDO implements DurableObject {
     // DO would close the socket (1012) in a tight reconnect loop. It bites the
     // owned+hosted path hardest: its extra cold `_entitlement` subrequest widens
     // the await window (BYOK/self-host skip it, which is why they never flap).
-    // userEntitled defaults true here; the persist after the entitlement fetch
-    // records the authoritative value.
+    // What the client asserted is in that first persist, so a frame delivered
+    // during the fetches restores it. A plan lookup can only narrow it; the
+    // persist after it records the authoritative values.
+    //
+    // The client says this session is relay-only (a Pro device relaying through
+    // a backend so agents can read along, analysis already done locally). Honor
+    // it, but STILL ask the registry when there is an owner to ask about: the
+    // client's flag settles analysis, and only the plan can settle whether this
+    // is OUR deployment — which is what the retention ceiling keys on. Skipping
+    // the lookup (the first cut) left every hosted relay session looking
+    // self-hosted, so the ceiling never applied to the sessions it exists for.
+    const assertedRelayOnly = message.relay_only === true;
+    this.userEntitled = !assertedRelayOnly;
+    this.relayOnly = assertedRelayOnly;
+    this.hostedRelay = false;
     this.persistSocketRuntime(ws);
 
     // Claim "latest active session" so an external agent can poll a single
@@ -943,20 +961,6 @@ export class SessionDO implements DurableObject {
     // userEntitled=false + relayOnly=true here: the session transits for the
     // agent loop, but analysis is deliberately the device's job — this is the
     // guard that keeps a relay session from spending the operator's LLM key.
-    this.userEntitled = true;
-    this.relayOnly = false;
-    this.hostedRelay = false;
-    // The client says this session is relay-only (a Pro device relaying through
-    // a backend so agents can read along, analysis already done locally). Honor
-    // it, but STILL ask the registry when there is an owner to ask about: the
-    // client's flag settles analysis, and only the plan can settle whether this
-    // is OUR deployment — which is what the retention ceiling keys on. Skipping
-    // the lookup here (the first cut) left every hosted relay session looking
-    // self-hosted, so the ceiling never applied to the sessions it exists for.
-    if (message.relay_only === true) {
-      this.userEntitled = false;
-      this.relayOnly = true;
-    }
     if (meta.owner_user_id && !this.clientLlmApiKey) {
       const ent = (await registry
         .fetch(`https://registry/_entitlement?user_id=${encodeURIComponent(meta.owner_user_id)}`)
@@ -965,8 +969,10 @@ export class SessionDO implements DurableObject {
       const access = sessionAnalysisAccess(ent ?? { entitled: true });
       // The client's assertion only ever narrows: a plan that would allow
       // analysis cannot re-grant it over a client that asked for relay-only.
-      this.userEntitled = this.relayOnly ? false : access.userEntitled;
-      this.relayOnly = this.relayOnly || access.relayOnly;
+      // Read from the message, not from `this.relayOnly`: a frame delivered
+      // during the fetch restores the fields from the socket.
+      this.userEntitled = assertedRelayOnly ? false : access.userEntitled;
+      this.relayOnly = assertedRelayOnly || access.relayOnly;
       // The two flags fail in opposite directions on a lookup failure.
       // Analysis fails OPEN (a registry blip must not degrade a paying user's
       // session — the default above). Retention fails CLOSED: a tenant-owned
@@ -975,7 +981,7 @@ export class SessionDO implements DurableObject {
       // ran (first hello → registry blip → pin or max-duration end would
       // otherwise keep the server copy forever). A real reply that says the
       // plan is not a relay still wins — only the failure path assumes.
-      this.hostedRelay = ent === null ? this.relayOnly : access.hostedRelay;
+      this.hostedRelay = ent === null ? assertedRelayOnly : access.hostedRelay;
     }
     // The retention ceiling's flag goes into META, not only socket runtime:
     // the max-duration alarm ends sessions with no socket to restore runtime
@@ -986,9 +992,17 @@ export class SessionDO implements DurableObject {
       // Re-read: a frame delivered during the registry fetches above may have
       // changed the meta (hidden the session, say), and writing this older
       // copy back would undo it.
-      meta = (await this.getMeta()) ?? meta;
-      meta.hosted_relay = true;
-      await this.ctx.storage.put("meta", meta);
+      const current = await this.getMeta();
+      // Gone means deleted during those fetches: don't bring it back.
+      if (current) {
+        meta = current;
+        meta.hosted_relay = true;
+        await this.ctx.storage.put("meta", meta);
+        // Ended while the registry was being asked: the end didn't know this was
+        // a relay, so its purge is set again with the ceiling. A keep-nothing
+        // session was purged by the end itself.
+        if (meta.ended && meta.retention !== "ephemeral") await this.applyEndRetention(meta);
+      }
     }
 
     // Re-persist to record the authoritative userEntitled resolved above (the
@@ -1050,6 +1064,14 @@ export class SessionDO implements DurableObject {
    * transient LLM failure leaves a window queued; a forced (session-end) pass
    * ignores it. In-memory — a hibernation wake merely retries a touch early. */
   private analysisRetryNotBefore = 0;
+  /**
+   * Counts erasures of this session's text: a purge, a redact, a delete. A
+   * model call holds nothing back while it runs, so one of those can land in
+   * the middle of it, and what comes back was built from text that is gone.
+   * Whoever calls a model and then stores compares this from before the call.
+   * In-memory is enough: an eviction takes the in-flight call with it.
+   */
+  private contentEpoch = 0;
 
   private async maybeRunAnalysis(force = false): Promise<void> {
     if (force) this.analysisForcePending = true;
@@ -1076,6 +1098,7 @@ export class SessionDO implements DurableObject {
   }
 
   private async runAnalysisPass(force = false): Promise<void> {
+    const epoch = this.contentEpoch;
     const pending = (await this.ctx.storage.get<number>("analysis:pending_count")) ?? 0;
     if (pending === 0 && !force) return;
     // A window held after a transient LLM failure stays queued; honor its
@@ -1199,6 +1222,14 @@ export class SessionDO implements DurableObject {
         `analysis pass "combined" failed (status=${combined.failure.status ?? "none"}, retryable=${isRetryableFailure(combined.failure)}): ${combined.failure.message}`,
       );
     }
+    // The session's text was erased while the model was reading it: keep none
+    // of the reply. After a redact the window is still queued and is read again
+    // without the other party's lines; a closing pass has no later trigger, so
+    // it asks for that read itself. After a purge the read finds nothing.
+    if (epoch !== this.contentEpoch) {
+      if (force) this.analysisForcePending = true;
+      return;
+    }
 
     // A transiently failed pass (cold model, 429, timeout) means these segments
     // reached us but the model never spoke to them. Rather than consume the
@@ -1279,6 +1310,7 @@ export class SessionDO implements DurableObject {
       return;
     }
     if (Math.random() >= priceTestSampleRate(this.env)) return; // sampled out — expected
+    const epoch = this.contentEpoch;
     try {
       const deltas = await runShadowPass(
         this.env,
@@ -1321,6 +1353,8 @@ export class SessionDO implements DurableObject {
         await this.notePriceTestSkipOnce(meta, "no target produced a shadow result — check each target's key secret (keyEnv)");
         return;
       }
+      // Erased while the shadow models were reading it: keep no samples.
+      if (epoch !== this.contentEpoch) for (const delta of deltas) delete delta.sample_output;
       const agg = (await this.ctx.storage.get<Record<string, TargetAgg>>("pricetest:agg")) ?? {};
       mergeAgg(agg, deltas);
       await this.ctx.storage.put("pricetest:agg", agg);
@@ -1607,6 +1641,9 @@ export class SessionDO implements DurableObject {
   }
 
   private async handleWhisperRequest(ws: WebSocket, message: ClientWhisperRequestMessage): Promise<void> {
+    // If the session's text is erased while the model writes, the asker still
+    // gets the answer, but it isn't stored (see contentEpoch).
+    const epoch = this.contentEpoch;
     const hotState = await this.getHotState();
     const fact = this.factForAsk(hotState, message.ask);
     const config = this.llmConfig();
@@ -1632,7 +1669,7 @@ export class SessionDO implements DurableObject {
         sourceSeq: fact.sourceSeq,
         kind: `pull-${message.ask}`,
       });
-      await this.storeCandidate(candidate);
+      if (epoch === this.contentEpoch) await this.storeCandidate(candidate);
       this.send(ws, {
         type: "whisper.answer",
         session_id: message.session_id,
@@ -1693,7 +1730,7 @@ export class SessionDO implements DurableObject {
       sourceSeq: recentWindow[recentWindow.length - 1]?.seq ?? 0,
       kind: `pull-${message.ask}`,
     });
-    await this.storeCandidate(candidate);
+    if (epoch === this.contentEpoch) await this.storeCandidate(candidate);
     this.send(ws, {
       type: "whisper.answer",
       session_id: message.session_id,
@@ -1798,8 +1835,11 @@ export class SessionDO implements DurableObject {
     });
     // Re-read: the flush above can wait on the model for seconds, and a frame
     // that arrived meanwhile (the user hiding the session) must not be undone
-    // by writing back the meta from before it.
-    await this.endSessionInternal((await this.getMeta()) ?? meta);
+    // by writing back the meta from before it. No meta at all means the session
+    // was deleted meanwhile, and writing the old one would bring it back.
+    const current = await this.getMeta();
+    if (!current) return;
+    await this.endSessionInternal(current);
   }
 
   /** Shared by the client's session.end and the max-duration alarm. */
@@ -1835,6 +1875,12 @@ export class SessionDO implements DurableObject {
       if (!a.keep) await this.deleteAttachment(a.id);
     }
 
+    await this.applyEndRetention(meta);
+  }
+
+  /** What becomes of the server's copy of a session that is over: purged now,
+   * purged later, or kept. */
+  private async applyEndRetention(meta: SessionMeta): Promise<void> {
     // A relayed session on OUR deployment never outlives the ceiling, whatever
     // retention the device chose (PLAN-REMOTE.md option C). The clamp only ever
     // shortens: ephemeral still purges now.
@@ -1893,6 +1939,7 @@ export class SessionDO implements DurableObject {
   private async handleRedact(): Promise<Response> {
     const meta = await this.getMeta();
     if (!meta) return new Response("not found", { status: 404 });
+    this.contentEpoch++;
 
     const segments = await this.segmentsSince(0);
     for (const segment of segments) {
@@ -1904,22 +1951,15 @@ export class SessionDO implements DurableObject {
       }
     }
 
-    // Redaction must cover DERIVED content too: ask and subtext candidates
-    // quote the OTHER party's words, and hot-state open_asks are OTHER's
-    // requests near-verbatim — leaving them readable via /review and
-    // /context defeated the one-tap promise the consent screen makes.
-    // Custom-category candidates can quote anyone (the user's definition
-    // decides what gets watched), so they redact too rather than guessing.
+    // Redaction must cover DERIVED content too, or /review and /context still
+    // hand out the OTHER party's words and the one-tap promise the consent
+    // screen makes is broken. Every stored candidate is blanked, whatever its
+    // source: a promise, suggestion, answer or assistant's line can repeat
+    // them as closely as an ask does.
     const candidateEntries = await this.ctx.storage.list<StoredCandidate>({ prefix: "candidate:" });
     for (const [key, entry] of candidateEntries) {
-      if (
-        entry.candidate.source === "asks" ||
-        entry.candidate.source === "subtext" ||
-        entry.candidate.source === "custom"
-      ) {
-        entry.candidate.text = "[redacted]";
-        await this.ctx.storage.put(key, entry);
-      }
+      entry.candidate.text = "[redacted]";
+      await this.ctx.storage.put(key, entry);
     }
 
     // Attachment text can quote third parties too — a window snapshot of a
@@ -1928,6 +1968,9 @@ export class SessionDO implements DurableObject {
     // user's own tool, not third-party speech.)
     for (const a of await this.listAttachments()) {
       a.text = "[redacted]";
+      // An image not yet delivered shows the same words.
+      a.has_image = false;
+      await this.ctx.storage.delete(`attachimg:${a.id}`);
       await this.ctx.storage.put(`attach:${a.id}`, a);
     }
 
@@ -1949,12 +1992,14 @@ export class SessionDO implements DurableObject {
       const hadDerived = hotState.open_asks.length > 0 ||
         (hotState.recent_commitments?.length ?? 0) > 0 ||
         (hotState.decisions?.length ?? 0) > 0 ||
-        hotState.last_commitment !== null;
+        hotState.last_commitment !== null ||
+        hotState.latest_suggestion !== null;
       if (hadDerived) {
         hotState.open_asks = [];
         hotState.recent_commitments = [];
         hotState.decisions = [];
         hotState.last_commitment = null;
+        hotState.latest_suggestion = null;
         await this.ctx.storage.put("hotstate", hotState);
       }
     }
@@ -1967,9 +2012,34 @@ export class SessionDO implements DurableObject {
     }
     await this.ctx.storage.delete("agentnotes:count");
 
+    // A question to an assistant carries a transcript excerpt, the other
+    // party's lines included. It goes whole: blanked, it would still be handed
+    // out as a question to answer.
+    for (const message of await this.listAgentMessages()) {
+      await this.ctx.storage.delete(`agentmsg:${message.id}`);
+    }
+
+    // The lists that stop an item being reported twice hold its text, so they
+    // go too. The worst that follows is a repeat, or one more hesitation note
+    // than the cap allows.
+    await this.ctx.storage.delete("decisions:seen");
+    await this.ctx.storage.delete("subtext:noise");
+
+    await this.dropPriceTestSamples();
+
     meta.redacted = true;
     await this.ctx.storage.put("meta", meta);
     return Response.json({ redacted: true });
+  }
+
+  /** The meta of a session that can take something pushed to it over HTTP, or
+   * the refusal to send. The same rule the socket path enforces: data landing
+   * after the session ended would outlive every purge alarm. */
+  private async openSessionMeta(): Promise<SessionMeta | Response> {
+    const meta = await this.getMeta();
+    if (!meta) return new Response("not found", { status: 404 });
+    if (meta.ended) return Response.json({ error: "session_ended" }, { status: 409 });
+    return meta;
   }
 
   /**
@@ -1982,13 +2052,8 @@ export class SessionDO implements DurableObject {
    * good manners.
    */
   private async handleAttach(request: Request): Promise<Response> {
-    let meta = await this.getMeta();
-    if (!meta) return new Response("not found", { status: 404 });
-    if (meta.ended) {
-      // Same rule as handleAgentResults: data landing after the session
-      // ended would outlive every purge alarm.
-      return Response.json({ error: "session_ended" }, { status: 409 });
-    }
+    const before = await this.openSessionMeta();
+    if (before instanceof Response) return before;
 
     let raw: unknown;
     try {
@@ -1996,6 +2061,11 @@ export class SessionDO implements DurableObject {
     } catch {
       return Response.json({ error: "invalid_json" }, { status: 400 });
     }
+
+    // Asked again: nothing is held back while a body is arriving, so the
+    // session can end or be deleted in that time.
+    const meta = await this.openSessionMeta();
+    if (meta instanceof Response) return meta;
 
     const result = sanitizeAttachment(raw);
     if (!result.ok) {
@@ -2016,8 +2086,6 @@ export class SessionDO implements DurableObject {
     if (imageBase64) {
       await this.ctx.storage.put(`attachimg:${attachment.id}`, imageBase64);
     }
-    // Re-read: frames may have changed the meta while the body was arriving.
-    meta = (await this.getMeta()) ?? meta;
     meta.last_activity_at = Date.now();
     await this.ctx.storage.put("meta", meta);
 
@@ -2222,13 +2290,8 @@ export class SessionDO implements DurableObject {
    * between "our LLM call found this" and "the agent posted this".
    */
   private async handleAgentResults(request: Request): Promise<Response> {
-    const meta = await this.getMeta();
-    if (!meta) return new Response("not found", { status: 404 });
-    if (meta.ended) {
-      // Same retention rule the WS path enforces: data pushed after the
-      // session ended would outlive every purge alarm.
-      return Response.json({ error: "session_ended" }, { status: 409 });
-    }
+    const before = await this.openSessionMeta();
+    if (before instanceof Response) return before;
 
     let payload: AgentResultsPayload;
     try {
@@ -2236,6 +2299,10 @@ export class SessionDO implements DurableObject {
     } catch {
       return Response.json({ error: "invalid_json" }, { status: 400 });
     }
+
+    // Asked again after the body, as in handleAttach.
+    const meta = await this.openSessionMeta();
+    if (meta instanceof Response) return meta;
 
     const triggeredBySeq = await this.lastStoredSeq();
 
@@ -2360,6 +2427,7 @@ export class SessionDO implements DurableObject {
   }
 
   private async handlePurge(): Promise<Response> {
+    this.contentEpoch++;
     await this.ctx.storage.deleteAll();
     await this.ctx.storage.deleteAlarm();
     return Response.json({ purged: true });
@@ -2424,7 +2492,23 @@ export class SessionDO implements DurableObject {
     return only?.seq ?? 0;
   }
 
+  /** Price-test samples are the extractions themselves (kept only with
+   * content logging on), so they go when the text does. The figures stay. */
+  private async dropPriceTestSamples(): Promise<void> {
+    const agg = await this.ctx.storage.get<Record<string, TargetAgg>>("pricetest:agg");
+    if (agg) {
+      for (const target of Object.values(agg)) delete target.sample_output;
+      await this.ctx.storage.put("pricetest:agg", agg);
+    }
+    const report = await this.ctx.storage.get<PriceTestReport>("pricetest:report");
+    if (report) {
+      for (const target of report.targets) delete target.sample_output;
+      await this.ctx.storage.put("pricetest:report", report);
+    }
+  }
+
   private async purgeTranscript(): Promise<void> {
+    this.contentEpoch++;
     const map = await this.ctx.storage.list({ prefix: "seg:" });
     for (const key of map.keys()) {
       await this.ctx.storage.delete(key);
@@ -2455,10 +2539,14 @@ export class SessionDO implements DurableObject {
     }
     await this.ctx.storage.delete("agentnotes:count");
     await this.ctx.storage.delete("hotstate");
+    // Both hold item text, lower-cased, to stop repeats within a session.
+    await this.ctx.storage.delete("decisions:seen");
+    await this.ctx.storage.delete("subtext:noise");
     await this.ctx.storage.delete("analysis:cursor");
     await this.ctx.storage.delete("analysis:pending_count");
     await this.ctx.storage.delete("analysis:retry_count");
     await this.ctx.storage.delete("llm:spend_units");
+    await this.dropPriceTestSamples();
   }
 
   // ---- LLM config + per-session budget ----
