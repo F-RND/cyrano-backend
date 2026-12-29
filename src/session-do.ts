@@ -10,6 +10,7 @@ import {
   narrowestRetention,
   relayRetentionAction,
   sessionAnalysisAccess,
+  RELAY_RETENTION_CEILING_MS,
 } from "./entitlement.js";
 import {
   costWeightedUnits,
@@ -655,7 +656,10 @@ export class SessionDO implements DurableObject {
       return;
     }
 
-    if (meta.retention === "pinned") return;
+    // Pinning does not lift the relay ceiling. A relayed session still on its
+    // duration alarm after it ended was cut off by a reset before its purge
+    // was set, by a version that did not start the hour with the end.
+    if (meta.retention === "pinned" && !meta.hosted_relay) return;
     await this.purgeTranscript();
     await this.ctx.storage.delete("alarm:purpose");
   }
@@ -961,7 +965,10 @@ export class SessionDO implements DurableObject {
     // userEntitled=false + relayOnly=true here: the session transits for the
     // agent loop, but analysis is deliberately the device's job — this is the
     // guard that keeps a relay session from spending the operator's LLM key.
-    if (meta.owner_user_id && !this.clientLlmApiKey) {
+    // Whether this hello brought its own key is read from the message: a frame
+    // from another socket during the fetch above restores that socket's key,
+    // which would skip the lookup and leave a relayed session unmarked.
+    if (meta.owner_user_id && !message.llm_api_key) {
       const ent = (await registry
         .fetch(`https://registry/_entitlement?user_id=${encodeURIComponent(meta.owner_user_id)}`)
         .then((r) => r.json())
@@ -982,7 +989,17 @@ export class SessionDO implements DurableObject {
       // otherwise keep the server copy forever). A real reply that says the
       // plan is not a relay still wins — only the failure path assumes.
       this.hostedRelay = ent === null ? assertedRelayOnly : access.hostedRelay;
+    } else {
+      this.userEntitled = !assertedRelayOnly;
+      this.relayOnly = assertedRelayOnly;
+      this.hostedRelay = false;
     }
+    // A frame from another socket during the fetches above put that socket's
+    // key and model on the instance. What is kept for this socket is what this
+    // hello said.
+    this.clientLlmApiKey = message.llm_api_key ?? null;
+    this.clientLlmProvider = message.llm_provider ?? null;
+    this.clientLlmModel = message.llm_model ?? null;
     // The retention ceiling's flag goes into META, not only socket runtime:
     // the max-duration alarm ends sessions with no socket to restore runtime
     // from (app killed → DO hibernates → alarm wake), and that path must not
@@ -1072,6 +1089,11 @@ export class SessionDO implements DurableObject {
    * In-memory is enough: an eviction takes the in-flight call with it.
    */
   private contentEpoch = 0;
+
+  /** Counts redacts alone. A pull answer written across one is withheld from
+   * the asker, not only left unstored: it can repeat the lines just redacted,
+   * and the app records what it is sent. */
+  private redactEpoch = 0;
 
   private async maybeRunAnalysis(force = false): Promise<void> {
     if (force) this.analysisForcePending = true;
@@ -1176,6 +1198,9 @@ export class SessionDO implements DurableObject {
 
     const hotState = await this.getHotState();
     const config = this.llmConfig();
+    // Read with the config: a frame from another socket during the model call
+    // puts that socket's key, or none, on the instance.
+    const ownKey = Boolean(this.clientLlmApiKey);
     const knownDetectedNames = (await this.listDetectedCategories()).map((d) => d.name);
     // Deliberately attached user context (newest few) rides into every pass
     // this tick. Kept attachments inform every subsequent tick too; ephemeral
@@ -1275,7 +1300,7 @@ export class SessionDO implements DurableObject {
     // measure what every configured provider would have cost on this same
     // window. Measurement-only, our keys, best-effort — never blocks or fails
     // the tick. Skipped for BYOK sessions inside the gate.
-    await this.maybeRunPriceTest(meta, window, knownCommitments, knownOpenAsks, userContext);
+    await this.maybeRunPriceTest(meta, window, knownCommitments, knownOpenAsks, userContext, ownKey);
 
     // Ephemeral attachments are single-use: consumed by this tick, gone now —
     // regardless of the session's retention tier.
@@ -1294,13 +1319,14 @@ export class SessionDO implements DurableObject {
     knownCommitments: string[],
     knownOpenAsks: string[],
     userContext: UserContextItem[],
+    ownKey: boolean,
   ): Promise<void> {
     // Each skip is logged (once per session, via a storage flag) so a silent
     // watcher always has a visible reason — the #1 debugging confusion is a
     // price-test that's enabled but never runs. `PRICE_TEST_SKIP` lines share
     // the marker prefix so `wrangler tail | grep PRICE_TEST` catches them too.
     if (!priceTestEnabled(this.env)) return; // flag off — expected, no log
-    if (this.clientLlmApiKey) {
+    if (ownKey) {
       await this.notePriceTestSkipOnce(meta, "session is BYOK (client key) — price-test runs only on hosted/our-key sessions");
       return;
     }
@@ -1641,9 +1667,12 @@ export class SessionDO implements DurableObject {
   }
 
   private async handleWhisperRequest(ws: WebSocket, message: ClientWhisperRequestMessage): Promise<void> {
-    // If the session's text is erased while the model writes, the asker still
-    // gets the answer, but it isn't stored (see contentEpoch).
+    // If the session's text is erased while the model writes, the answer isn't
+    // stored (see contentEpoch). After a purge or delete the asker still gets
+    // it; after a redact they get an empty one (see redactEpoch).
     const epoch = this.contentEpoch;
+    const redacts = this.redactEpoch;
+    const unlessRedacted = <T>(answer: T): T | null => (redacts === this.redactEpoch ? answer : null);
     const hotState = await this.getHotState();
     const fact = this.factForAsk(hotState, message.ask);
     const config = this.llmConfig();
@@ -1674,7 +1703,7 @@ export class SessionDO implements DurableObject {
         type: "whisper.answer",
         session_id: message.session_id,
         ask: message.ask,
-        candidate,
+        candidate: unlessRedacted(candidate),
         answered_from: "hot_state",
       });
       return;
@@ -1706,7 +1735,7 @@ export class SessionDO implements DurableObject {
 
     const window = await this.segmentsSince(0);
     const recentWindow = window.slice(-12);
-    const fallbackText = await this.runFallbackAsk(config, message.ask, recentWindow);
+    const fallbackText = unlessRedacted(await this.runFallbackAsk(config, message.ask, recentWindow));
     if (!fallbackText) {
       await this.flushLlmSpend();
       this.send(ws, {
@@ -1735,7 +1764,7 @@ export class SessionDO implements DurableObject {
       type: "whisper.answer",
       session_id: message.session_id,
       ask: message.ask,
-      candidate,
+      candidate: unlessRedacted(candidate),
       answered_from: "llm",
     });
   }
@@ -1847,6 +1876,17 @@ export class SessionDO implements DurableObject {
     meta.ended = true;
     meta.ended_at = Date.now();
     await this.ctx.storage.put("meta", meta);
+    // A relayed session's hour starts here, before the reports below wait on
+    // other objects: a reset part way through (a deploy, say) must not leave
+    // its text on the duration alarm, which can be hours off.
+    // `applyEndRetention` settles the alarm once the end is done.
+    if (meta.hosted_relay) {
+      // A keep-nothing session is due now; its minute is only room for the
+      // reports below, which read the transcript.
+      const wait = meta.retention === "ephemeral" ? 60_000 : RELAY_RETENTION_CEILING_MS;
+      await this.ctx.storage.put("alarm:purpose", "relay_ttl");
+      await this.ctx.storage.setAlarm(meta.ended_at + wait);
+    }
 
     // Emit the accumulated price-test report (if any) here rather than in the
     // client-end path, so a max-duration alarm end reports too. Best-effort:
@@ -1884,12 +1924,16 @@ export class SessionDO implements DurableObject {
     // A relayed session on OUR deployment never outlives the ceiling, whatever
     // retention the device chose (PLAN-REMOTE.md option C). The clamp only ever
     // shortens: ephemeral still purges now.
+    // Read the mark again: a relay `hello` can set it after `meta` was read,
+    // while the end is still reporting its cost, and a frame from another
+    // socket then puts `this.hostedRelay` back to what that socket knew.
+    const stored = await this.getMeta();
     const action = relayRetentionAction({
       retention: meta.retention,
       // Meta first: on the max-duration alarm path after hibernation there was
       // no socket message to restore `this.hostedRelay` from, and the instance
       // field sits at its false default.
-      hostedRelay: meta.hosted_relay === true || this.hostedRelay,
+      hostedRelay: stored?.hosted_relay === true || meta.hosted_relay === true || this.hostedRelay,
       retain24hMs: RETENTION_24H_MS,
     });
     switch (action.kind) {
@@ -1938,6 +1982,9 @@ export class SessionDO implements DurableObject {
 
   private async handleRedact(): Promise<Response> {
     const meta = await this.getMeta();
+    // Counted before the 404: a session can be deleted while a pull is in
+    // flight and then redacted, and the app takes that 404 as done.
+    this.redactEpoch++;
     if (!meta) return new Response("not found", { status: 404 });
     this.contentEpoch++;
 
