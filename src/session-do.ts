@@ -2489,8 +2489,19 @@ export class SessionDO implements DurableObject {
    * Takes away notes an assistant filed, by id, when the person deletes them in
    * the app. A session that isn't here has none left, so that is a 200 too: a
    * 404 tells the app this server has no such route and still has the note.
+   *
+   * The router keeps assistant keys and free-cold credentials off this route,
+   * and fetch() keeps accounts off each other's sessions. A session stored
+   * with no owner at all passes that gate for any signed-in account. No
+   * account made it, so this route takes only the server's own token there.
+   * Other routes follow the shared gate.
    */
   private async handleDeleteNotes(request: Request): Promise<Response> {
+    const meta = await this.getMeta();
+    const unowned = meta && !meta.owner_user_id && !meta.operator_owned;
+    if (unowned && identityFromUrl(new URL(request.url)).kind !== "operator") {
+      return new Response("forbidden", { status: 403 });
+    }
     let body: { ids?: unknown } | null;
     try {
       body = (await request.json()) as { ids?: unknown } | null;
