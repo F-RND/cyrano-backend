@@ -1023,6 +1023,41 @@ describe("a filed note the owner deletes", () => {
     expect(s.storage.map.has("meta")).toBe(true);
   });
 
+  it.each([
+    ["no owner recorded, another signed-in account", {}, "user:user_2", 403],
+    ["no owner recorded, the server's own token", {}, "operator", 200],
+    ["its own account", { owner_user_id: "user_1" }, "user:user_1", 200],
+    ["another account's", { owner_user_id: "user_1" }, "user:user_2", 403],
+    ["the operator's own, an account", { operator_owned: true }, "user:user_2", 403],
+  ])("may be taken off a session (%s)", async (_case, owner, identity, status) => {
+    const s = makeSession();
+    const ws = await s.hello("pinned");
+    await s.say(ws, 1);
+    await s.push({ notes: [{ text: "bring the charger" }] });
+    const [note] = await notes(s);
+    const { operator_owned: _o, owner_user_id: _u, ...meta } = s.storage.map.get("meta") as Record<string, unknown>;
+    s.storage.map.set("meta", { ...meta, ...owner });
+    const response = await s.session.fetch(
+      new Request(`https://session/session/${SESSION_ID}/notes/delete?_identity=${identity}`, {
+        method: "POST",
+        body: JSON.stringify({ ids: [note!.id] }),
+      }),
+    );
+    expect(response.status).toBe(status);
+    expect(s.storage.map.has(`agentnote:${note!.id}`)).toBe(status !== 200);
+  });
+
+  it("answers an account 200 for a session that is no longer there", async () => {
+    const s = makeSession();
+    const response = await s.session.fetch(
+      new Request(`https://session/session/${SESSION_ID}/notes/delete?_identity=user:user_1`, {
+        method: "POST",
+        body: JSON.stringify({ ids: ["gone"] }),
+      }),
+    );
+    expect(response.status).toBe(200);
+  });
+
   it("answers 200 for a session that is not there, and refuses a request naming nothing", async () => {
     const s = makeSession();
     expect((await forget(s, { ids: ["gone"] })).status).toBe(200);
